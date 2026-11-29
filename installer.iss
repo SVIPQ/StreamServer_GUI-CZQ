@@ -31,4 +31,4 @@ Name: "{group}\{#MyAppName} {#AppVersion}"; Filename: "{app}\{#MyAppExeBase}_{#A
 Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"
 
 [Run]
-Filename: "{app}\{#MyAppExeBase}_{#AppVersion}.exe"; Description: "立即启动 {#MyAppName}"; Flags: nowait postskip unchecked
+Filename: "{app}\{#MyAppExeBase}_{#AppVersion}.exe"; Description: "立即启动 {#MyAppName}"; Flags: nowait
