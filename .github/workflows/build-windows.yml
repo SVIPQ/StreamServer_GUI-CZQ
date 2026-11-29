@@ -32,7 +32,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pillow pyinstaller
+          pip install pystray pillow pyinstaller
 
       - name: Install Inno Setup
         shell: pwsh
@@ -58,7 +58,7 @@ jobs:
           if (Test-Path "app.ico") {
             $iconArg = @("--icon", "app.ico", "--add-data", "app.ico;.")
           }
-          pyinstaller --noconfirm --windowed --onedir --name $pkgName --add-data "VERSION;." @iconArg main.py
+          pyinstaller --noconfirm --windowed --onedir --name $pkgName --add-data "VERSION;." --hidden-import pystray._win32 --hidden-import PIL._tkinter_finder @iconArg main.py
           Copy-Item "mediamtx.exe" -Destination "dist\$pkgName\mediamtx.exe" -Force
 
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"

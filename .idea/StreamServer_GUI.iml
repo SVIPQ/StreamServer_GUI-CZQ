@@ -5,11 +5,7 @@
       <excludeFolder url="file://$MODULE_DIR$/.venv" />
       <excludeFolder url="file://$MODULE_DIR$/StreamServer_GUI/.venv" />
     </content>
-    <orderEntry type="jdk" jdkName="H:\编程\StreamServer_GUI\.venv" jdkType="Python SDK" />
+    <orderEntry type="jdk" jdkName="H:\编程\StreamServer_GUI-CZQ\.venv" jdkType="Python SDK" />
     <orderEntry type="sourceFolder" forTests="false" />
   </component>
-  <component name="PackageRequirementsSettings" />
-  <component name="PyDocumentationSettings" />
-  <component name="ReSTService" />
-  <component name="TestRunnerService" />
 </module>

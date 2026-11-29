@@ -179,3 +179,10 @@ cython_debug/
 #  refer to https://docs.cursor.com/context/ignore-files
 .cursorignore
 .cursorindexingignore
+server_config.json
+server_config.json
+server_config.json
+.build/Debug.build.xml
+.build/Release.build.xml
+/.idea
+/.idea

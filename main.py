@@ -1,20 +1,35 @@
 import ctypes
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import messagebox, simpledialog
+from tkinter import filedialog, messagebox
 import urllib.request
+
+if os.name == "nt":
+    try:
+        import winreg
+    except ImportError:
+        winreg = None
+else:
+    winreg = None
 
 try:
     from PIL import Image, ImageDraw, ImageTk
     HAS_PIL = True
 except ImportError:
     HAS_PIL = False
+
+try:
+    import pystray
+    HAS_PYSTRAY = True
+except ImportError:
+    HAS_PYSTRAY = False
 
 if os.name == "nt":
     try:
@@ -32,6 +47,8 @@ ENGINE_YAML = os.path.join(APP_DIR, "mediamtx.yml")
 ENGINE_BIN = os.path.join(APP_DIR, "mediamtx.exe" if os.name == "nt" else "mediamtx")
 ICON_FILE = os.path.join(APP_DIR, "app.ico")
 VERSION_FILE = os.path.join(APP_DIR, "VERSION")
+RUN_REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RUN_APP_NAME = "CzqStreamServerConsole"
 
 
 def get_app_version():
@@ -47,7 +64,7 @@ def get_app_version():
                         return ver
             except Exception:
                 pass
-    return "v2.0.0.2"
+    return "v2.1.0.2"
 
 
 APP_VERSION = get_app_version()
@@ -59,6 +76,10 @@ BG_PILL = "#EEF2F7"
 BG_PILL_HOVER = "#E2E8F0"
 ACCENT_BLUE = "#2563EB"
 ACCENT_BLUE_HOVER = "#1D4ED8"
+PUSH_PILL_BG = "#DBEAFE"
+PUSH_DOT = "#1D4ED8"
+PULL_PILL_BG = "#FFEDD5"
+PULL_DOT = "#EA580C"
 GREEN_BG = "#DCFCE7"
 GREEN_FG = "#15803D"
 RED_BG = "#FEE2E2"
@@ -67,13 +88,15 @@ TEXT_PRIMARY = "#0F172A"
 TEXT_MUTED = "#475569"
 
 DEFAULT_CONFIG = {
-    "server_name": "4K60_LowLatency_Hub",
+    "server_name": "Czq-流媒体推流控制台",
     "auto_start_on_launch": True,
-    "stream_key_enabled": False,
-    "stream_key": "",
+    "auto_launch_windows": False,
+    "hide_on_auto_launch": False,
     "network_mode": "lan",
     "public_ip": "",
     "custom_host": "",
+    "obs_path": "",
+    "vmix_path": "",
     "protocols": {
         "rtmp_enabled": True,
         "rtmp_port": 1935,
@@ -81,8 +104,8 @@ DEFAULT_CONFIG = {
         "srt_port": 8890,
         "rtsp_enabled": True,
         "rtsp_port": 8554,
-        "webrtc_enabled": True,
-        "webrtc_port": 8891
+        "webrtc_enabled": False,
+        "webrtc_port": 8889
     },
     "video_audio_constraints": {
         "max_resolution": "3840x2160 (4K)",
@@ -102,8 +125,22 @@ DEFAULT_CONFIG = {
         "live/stream2",
         "live/stream3"
     ],
-    "active_stream_path": "live/stream1"
+    "active_stream_path": "live/stream1",
+    "stream_keys": {
+        "live/stream1": {"enabled": False, "key": ""},
+        "live/stream2": {"enabled": False, "key": ""},
+        "live/stream3": {"enabled": False, "key": ""}
+    }
 }
+
+
+def normalize_live_path(raw_input: str) -> str:
+    s = (raw_input or "").strip().strip("/")
+    if s.lower().startswith("live/"):
+        s = s[5:].strip("/")
+    if not s:
+        s = "stream1"
+    return f"live/{s}"
 
 
 def get_local_ip():
@@ -115,6 +152,32 @@ def get_local_ip():
         return ip
     except Exception:
         return "127.0.0.1"
+
+
+def get_gateway_ip():
+    if os.name == "nt":
+        try:
+            creationflags = subprocess.CREATE_NO_WINDOW
+            out = subprocess.check_output(
+                ["route", "print", "0.0.0.0"],
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=creationflags
+            )
+            for line in out.splitlines():
+                parts = re.split(r"\s+", line.strip())
+                if len(parts) >= 4 and parts[0] == "0.0.0.0" and parts[1] == "0.0.0.0":
+                    gw = parts[2]
+                    if re.match(r"^\d+\.\d+\.\d+\.\d+$", gw) and gw != "0.0.0.0":
+                        return gw
+        except Exception:
+            pass
+    local_ip = get_local_ip()
+    if "." in local_ip:
+        parts = local_ip.split(".")
+        return f"{parts[0]}.{parts[1]}.{parts[2]}.1"
+    return "192.168.1.1"
 
 
 def fetch_public_ip():
@@ -129,8 +192,38 @@ def fetch_public_ip():
     return ""
 
 
+def terminate_orphan_media_processes():
+    """清理残留的 mediamtx 引擎进程，避免异常退出后端口被占用"""
+    killed = []
+    if os.name == "nt":
+        creationflags = subprocess.CREATE_NO_WINDOW
+        for proc_name in ("mediamtx.exe",):
+            try:
+                res = subprocess.run(
+                    ["taskkill", "/F", "/IM", proc_name],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    creationflags=creationflags
+                )
+                if res.returncode == 0:
+                    killed.append(proc_name)
+            except Exception:
+                pass
+    else:
+        for proc_name in ("mediamtx",):
+            try:
+                res = subprocess.run(["pkill", "-f", proc_name], capture_output=True, text=True)
+                if res.returncode == 0:
+                    killed.append(proc_name)
+            except Exception:
+                pass
+    return killed
+
+
 def make_aa_round_image(width, height, radius, fill_hex, parent_bg_hex, border_hex=None, border_width=1):
-    scale = 3
+    scale = 4
     w, h = max(4, int(width)), max(4, int(height))
     sw, sh = w * scale, h * scale
     sr = min(int(radius * scale), sw // 2, sh // 2)
@@ -146,18 +239,18 @@ def make_aa_round_image(width, height, radius, fill_hex, parent_bg_hex, border_h
     else:
         draw.rounded_rectangle([0, 0, sw - 1, sh - 1], radius=sr, fill=fill_hex)
 
-    img = img.resize((w, h), Image.Resampling.BILINEAR)
+    img = img.resize((w, h), Image.Resampling.LANCZOS)
     return ImageTk.PhotoImage(img)
 
 
 def draw_shape(canvas, w, h, radius, fill, parent_bg, outline="", width=1, tag="bg"):
-    w = max(8, int(w))
-    h = max(8, int(h))
+    w = max(4, int(w))
+    h = max(4, int(h))
     canvas.delete(tag)
     if HAS_PIL:
         if not hasattr(canvas, "_img_cache"):
             canvas._img_cache = {}
-        if len(canvas._img_cache) > 80:
+        if len(canvas._img_cache) > 160:
             canvas._img_cache.clear()
         key = (w, h, radius, fill, parent_bg, outline, width)
         if key not in canvas._img_cache:
@@ -215,10 +308,7 @@ class PillButton(tk.Canvas):
             fill=fill, parent_bg=self.parent_bg, outline=self.border_color,
             width=1 if self.border_color else 0, tag="bg"
         )
-        self.create_text(
-            self.width_px // 2, self.height_px // 2,
-            text=self.text, fill=self.fg_color, font=self.font, tags="txt"
-        )
+        self.create_text(self.width_px // 2, self.height_px // 2, text=self.text, fill=self.fg_color, font=self.font, tags="txt")
 
     def _on_enter(self, _e):
         self._hover = True
@@ -234,7 +324,7 @@ class PillButton(tk.Canvas):
 
 
 class PillSelect(tk.Canvas):
-    def __init__(self, parent, values, current_value, on_change=None, width=140, height=30, parent_bg=BG_CARD):
+    def __init__(self, parent, values, current_value, on_change=None, width=156, height=30, parent_bg=BG_CARD):
         super().__init__(parent, width=width, height=height, bg=parent_bg, highlightthickness=0, bd=0, cursor="hand2")
         self.values = list(values)
         self.current = current_value if current_value in self.values else (self.values[0] if self.values else "")
@@ -269,12 +359,12 @@ class PillSelect(tk.Canvas):
         self.delete("txt")
         bg = BG_PILL_HOVER if self._hover else BG_PILL
         draw_shape(self, self.width_px, self.height_px, self.height_px // 2, fill=bg, parent_bg=self.parent_bg, outline=BORDER_CARD, width=1, tag="bg")
-        self.create_text(12, self.height_px // 2, text=str(self.current), anchor="w", fill=TEXT_PRIMARY, font=("Microsoft YaHei", 9, "bold"), tags="txt")
-        self.create_text(self.width_px - 10, self.height_px // 2, text="⟳", anchor="e", fill=ACCENT_BLUE, font=("Microsoft YaHei", 10, "bold"), tags="txt")
+        self.create_text(13, self.height_px // 2, text=str(self.current), anchor="w", fill=TEXT_PRIMARY, font=("Microsoft YaHei", 9, "bold"), tags="txt")
+        self.create_text(self.width_px - 11, self.height_px // 2, text="⟳", anchor="e", fill=ACCENT_BLUE, font=("Microsoft YaHei", 10, "bold"), tags="txt")
 
 
 class PillToggle(tk.Canvas):
-    def __init__(self, parent, variable: tk.BooleanVar, command=None, width=48, height=26, parent_bg=BG_CARD):
+    def __init__(self, parent, variable: tk.BooleanVar, command=None, width=48, height=24, parent_bg=BG_CARD):
         super().__init__(parent, width=width, height=height, bg=parent_bg, highlightthickness=0, bd=0, cursor="hand2")
         self.var = variable
         self.command = command
@@ -317,7 +407,7 @@ class PillEntry(tk.Canvas):
         self.bg_pill = bg_pill
         self.parent_bg = parent_bg
         self.readonly = readonly
-        self._last_size = None
+        self._last_w = None
         self._debounce_id = None
 
         self.entry = tk.Entry(
@@ -334,25 +424,24 @@ class PillEntry(tk.Canvas):
             self.entry.config(state="readonly")
 
         self.bind("<Configure>", self._on_resize)
-        self._draw_bg(width, height)
+        self._draw_bg(width)
 
-    def _draw_bg(self, w, h):
+    def _draw_bg(self, w):
         w = max(24, int(w))
-        h = max(16, int(h))
+        h = self.height_px
         draw_shape(self, w, h, h // 2, fill=self.bg_pill, parent_bg=self.parent_bg, outline=BORDER_CARD, width=1, tag="bg")
         self.delete("win")
-        pad_x = min(12, max(6, h // 2))
-        self.create_window(pad_x, h // 2, window=self.entry, anchor="w", width=max(w - pad_x * 2, 12), tags="win")
+        pad_x = min(13, max(8, h // 2))
+        self.create_window(pad_x, h // 2, window=self.entry, anchor="w", width=max(w - pad_x * 2, 16), tags="win")
 
     def _on_resize(self, event):
         w = max(24, event.width)
-        h = max(16, self.height_px)
-        if (w, h) == self._last_size:
+        if w == self._last_w:
             return
-        self._last_size = (w, h)
+        self._last_w = w
         if self._debounce_id:
             self.after_cancel(self._debounce_id)
-        self._debounce_id = self.after(30, lambda cw=w, ch=h: self._draw_bg(cw, ch))
+        self._debounce_id = self.after(30, lambda cw=w: self._draw_bg(cw))
 
     def get(self):
         return self.entry.get()
@@ -367,25 +456,31 @@ class PillEntry(tk.Canvas):
 
 
 class LightCard(tk.Canvas):
-    def __init__(self, parent, radius=18, bg_card=BG_CARD, border=BORDER_CARD, parent_bg=BG_ROOT):
+    def __init__(self, parent, radius=20, bg_card=BG_CARD, border=BORDER_CARD, parent_bg=BG_ROOT, pad_x=14, pad_y=14):
         super().__init__(parent, bg=parent_bg, highlightthickness=0, bd=0)
         self.radius = radius
         self.bg_card = bg_card
         self.border = border
         self.parent_bg = parent_bg
+        self.pad_x = pad_x
+        self.pad_y = pad_y
         self._last_size = None
         self._debounce_id = None
 
         self.inner = tk.Frame(self, bg=bg_card)
-        self.win_id = self.create_window(12, 10, window=self.inner, anchor="nw")
+        self.win_id = self.create_window(pad_x, pad_y, window=self.inner, anchor="nw")
         self.bind("<Configure>", self._on_resize)
 
     def _render_card(self, w, h):
-        w = max(40, int(w))
-        h = max(30, int(h))
+        w = max(30, int(w))
+        h = max(24, int(h))
         draw_shape(self, w, h, self.radius, fill=self.bg_card, parent_bg=self.parent_bg, outline=self.border, width=1, tag="card")
         self.tag_lower("card")
-        self.itemconfigure(self.win_id, width=max(w - 24, 10), height=max(h - 20, 10))
+        self.itemconfigure(
+            self.win_id,
+            width=max(w - self.pad_x * 2, 10),
+            height=max(h - self.pad_y * 2, 10)
+        )
 
     def _on_resize(self, event):
         size = (event.width, event.height)
@@ -394,33 +489,149 @@ class LightCard(tk.Canvas):
         self._last_size = size
         if self._debounce_id:
             self.after_cancel(self._debounce_id)
-        self._debounce_id = self.after(35, lambda cw=event.width, ch=event.height: self._render_card(cw, ch))
+        self._debounce_id = self.after(30, lambda cw=event.width, ch=event.height: self._render_card(cw, ch))
+
+
+class StreamNameDialog(tk.Toplevel):
+    def __init__(self, parent, title="新增流通道", initial_suffix=""):
+        super().__init__(parent)
+        self.result = None
+        self.title(title)
+        self.configure(bg=BG_ROOT)
+        self.resizable(False, False)
+        self.transient(parent)
+
+        if os.path.exists(ICON_FILE):
+            try:
+                self.iconbitmap(ICON_FILE)
+            except Exception:
+                pass
+
+        w, h = 420, 184
+        px = parent.winfo_rootx() + max(20, (parent.winfo_width() - w) // 2)
+        py = parent.winfo_rooty() + max(20, (parent.winfo_height() - h) // 2)
+        self.geometry(f"{w}x{h}+{px}+{py}")
+
+        card = LightCard(self, radius=20, bg_card=BG_CARD, border=BORDER_CARD, parent_bg=BG_ROOT, pad_x=14, pad_y=14)
+        card.pack(fill="both", expand=True, padx=12, pady=12)
+
+        inner = card.inner
+        tk.Label(inner, text=title, bg=BG_CARD, fg=TEXT_PRIMARY, font=("Microsoft YaHei", 11, "bold")).pack(anchor="w")
+        tk.Label(inner, text="请输入 live/ 后面的通道名称（例如 cam4）：", bg=BG_CARD, fg=TEXT_MUTED, font=("Microsoft YaHei", 9)).pack(anchor="w", pady=(4, 8))
+
+        input_row = tk.Frame(inner, bg=BG_CARD)
+        input_row.pack(fill="x")
+
+        prefix_pill = tk.Canvas(input_row, width=68, height=32, bg=BG_CARD, highlightthickness=0, bd=0)
+        prefix_pill.pack(side="left", padx=(0, 8))
+        draw_shape(prefix_pill, 68, 32, 16, fill=BG_PILL, parent_bg=BG_CARD, outline=BORDER_CARD, width=1, tag="bg")
+        prefix_pill.create_text(34, 16, text="live/", fill=ACCENT_BLUE, font=("Consolas", 10, "bold"))
+
+        self.ent_suffix = PillEntry(input_row, width=250, height=32, bg_pill=BG_PILL, parent_bg=BG_CARD, font=("Consolas", 10))
+        self.ent_suffix.set_text(initial_suffix)
+        self.ent_suffix.pack(side="left", fill="x", expand=True)
+        self.ent_suffix.entry.focus_set()
+        self.ent_suffix.entry.bind("<Return>", lambda _e: self._on_ok())
+        self.ent_suffix.entry.bind("<Escape>", lambda _e: self._on_cancel())
+
+        btn_row = tk.Frame(inner, bg=BG_CARD)
+        btn_row.pack(fill="x", pady=(14, 0))
+
+        PillButton(
+            btn_row, text="确定", command=self._on_ok,
+            bg_color=ACCENT_BLUE, hover_color=ACCENT_BLUE_HOVER, fg_color="#FFFFFF",
+            height=30, padx=18, font=("Microsoft YaHei", 9, "bold"), parent_bg=BG_CARD
+        ).pack(side="right")
+
+        PillButton(
+            btn_row, text="取消", command=self._on_cancel,
+            bg_color=BG_PILL, hover_color=BG_PILL_HOVER, fg_color=TEXT_PRIMARY, border_color=BORDER_CARD,
+            height=30, padx=16, font=("Microsoft YaHei", 9, "bold"), parent_bg=BG_CARD
+        ).pack(side="right", padx=(0, 8))
+
+        self.grab_set()
+        self.wait_window()
+
+    def _on_ok(self):
+        raw = self.ent_suffix.get().strip()
+        if not raw:
+            messagebox.showwarning("提示", "请输入 live/ 后面的通道名称。", parent=self)
+            return
+        self.result = normalize_live_path(raw)
+        self.destroy()
+
+    def _on_cancel(self):
+        self.result = None
+        self.destroy()
 
 
 class WhiteCapsuleStreamGUI:
-    def __init__(self, root):
+    def __init__(self, root, start_hidden=False):
         self.root = root
+        self.root.withdraw()
         self.root.title(f"Czq-流媒体推流控制台 {APP_VERSION}")
-        self.root.geometry("940x820")
-        self.root.minsize(640, 520)
+        self.win_w = 980
+        self.win_h = 900
+        self.root.minsize(920, 840)
         self.root.configure(bg=BG_ROOT)
         self._apply_window_icon()
+        self._center_window_on_screen()
 
         self.process = None
         self.start_ts = None
+        self._intentional_stop = False
+        self.tray_icon = None
+
+        terminate_orphan_media_processes()
+
         self.local_ip = get_local_ip()
+        self.gateway_ip = get_gateway_ip()
         self.config = self.load_or_create_config()
+        self._normalize_all_stream_paths()
+        self._ensure_stream_keys_dict()
 
         self._build_ui()
-        self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
-
-        self.rebuild_stream_pills()
-        self._on_key_toggle_changed(initial=True)
-        self.refresh_urls(silent=True)
-        self._tick_uptime()
+        should_hide = bool(
+            start_hidden or (self.config.get("auto_launch_windows") and self.config.get("hide_on_auto_launch"))
+        )
+        if not should_hide:
+            self.root.deiconify()
 
         if self.var_auto_start.get():
             self.root.after(300, self.start_server)
+
+        if should_hide:
+            self.root.after(450, self.hide_to_tray)
+        self._setup_tray_icon()
+        self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
+
+        self.rebuild_stream_pills()
+        self._load_active_stream_key_ui()
+        self._apply_network_mode_ui()
+        self.sync_left_and_right(silent=True)
+        self._tick_uptime()
+        self._monitor_engine_health()
+
+        if self.var_auto_start.get():
+            self.root.after(300, self.start_server)
+
+        if start_hidden or (self.config.get("auto_launch_windows") and self.config.get("hide_on_auto_launch")):
+            self.root.after(450, self.hide_to_tray)
+
+    def _center_window_on_screen(self):
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        x = max(0, (sw - self.win_w) // 2)
+        y = max(0, (sh - self.win_h) // 2)
+        self.root.geometry(f"{self.win_w}x{self.win_h}+{x}+{y}")
+
+    def show_from_tray(self):
+        try:
+            self.root.deiconify()
+            self.root.lift()
+            self.root.focus_force()
+        except Exception:
+            pass
 
     def _apply_window_icon(self):
         candidates = [ICON_FILE]
@@ -434,40 +645,296 @@ class WhiteCapsuleStreamGUI:
                 except Exception:
                     pass
 
+    def _load_tray_image(self):
+        candidates = [ICON_FILE]
+        if hasattr(sys, "_MEIPASS"):
+            candidates.append(os.path.join(sys._MEIPASS, "app.ico"))
+        if HAS_PIL:
+            for p in candidates:
+                if os.path.exists(p):
+                    try:
+                        return Image.open(p).resize((64, 64), Image.Resampling.LANCZOS)
+                    except Exception:
+                        pass
+            img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+            d = ImageDraw.Draw(img)
+            d.ellipse([4, 4, 60, 60], fill=ACCENT_BLUE)
+            d.polygon([24, 18, 24, 46, 46, 32], fill="#FFFFFF")
+            return img
+        return None
+
+    def _setup_tray_icon(self):
+        if not HAS_PYSTRAY:
+            return
+        img = self._load_tray_image()
+        if img is None:
+            return
+
+        def is_running(_item):
+            return bool(self.process and self.process.poll() is None)
+
+        def is_autostart(_item):
+            return bool(self.var_auto_launch.get())
+
+        def is_autohide(_item):
+            return bool(self.var_hide_on_autostart.get())
+
+        def menu_toggle_window(_icon, _item):
+            self.root.after(0, self.toggle_window_visibility)
+
+        def menu_toggle_autostart(_icon, _item):
+            def _do():
+                self.var_auto_launch.set(not self.var_auto_launch.get())
+                self.on_autostart_toggled()
+            self.root.after(0, _do)
+
+        def menu_toggle_engine(_icon, _item):
+            self.root.after(0, self.toggle_server)
+
+        def menu_toggle_autohide(_icon, _item):
+            def _do():
+                self.var_hide_on_autostart.set(not self.var_hide_on_autostart.get())
+                self.on_hide_on_autostart_toggled()
+            self.root.after(0, _do)
+
+        def menu_exit(_icon, _item):
+            self.root.after(0, self.exit_from_tray)
+
+        menu = pystray.Menu(
+            pystray.MenuItem("显示/隐藏主界面", menu_toggle_window, default=True),
+            pystray.MenuItem("开启自启", menu_toggle_autostart, checked=is_autostart),
+            pystray.MenuItem("是否运行", menu_toggle_engine, checked=is_running),
+            pystray.MenuItem("是否开启自动隐藏", menu_toggle_autohide, checked=is_autohide),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("退出", menu_exit),
+        )
+        self.tray_icon = pystray.Icon(RUN_APP_NAME, img, f"Czq-流媒体推流控制台 {APP_VERSION}", menu)
+        threading.Thread(target=self.tray_icon.run, daemon=True).start()
+
+    def toggle_window_visibility(self):
+        if self.root.state() == "withdrawn" or self.root.state() == "iconic":
+            self.show_from_tray()
+        else:
+            self.hide_to_tray()
+
+    def show_from_tray(self):
+        try:
+            self.root.deiconify()
+            self._center_window_on_screen()
+            self.root.lift()
+            self.root.focus_force()
+        except Exception:
+            pass
+
+    def hide_to_tray(self):
+        try:
+            if HAS_PYSTRAY and self.tray_icon is not None:
+                self.root.withdraw()
+            else:
+                self.root.iconify()
+        except Exception:
+            pass
+
+    def exit_from_tray(self):
+        if self.tray_icon is not None:
+            try:
+                self.tray_icon.stop()
+            except Exception:
+                pass
+            self.tray_icon = None
+        self.stop_server()
+        self.root.destroy()
+
     def load_or_create_config(self):
         if not os.path.exists(CONFIG_FILE):
             with open(CONFIG_FILE, "w", encoding="utf-8") as f:
                 json.dump(DEFAULT_CONFIG, f, indent=2, ensure_ascii=False)
-            return DEFAULT_CONFIG.copy()
+            return json.loads(json.dumps(DEFAULT_CONFIG))
         with open(CONFIG_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
         for k, v in DEFAULT_CONFIG.items():
             if k not in data:
-                data[k] = v
-        p = data.get("protocols", {})
-        if p.get("webrtc_port") == 8000:
-            p["webrtc_port"] = 8891
+                data[k] = json.loads(json.dumps(v))
         return data
+
+    def _normalize_all_stream_paths(self):
+        raw_paths = self.config.get("stream_paths") or ["live/stream1"]
+        norm_paths = []
+        for p in raw_paths:
+            np = normalize_live_path(str(p))
+            if np not in norm_paths:
+                norm_paths.append(np)
+        self.config["stream_paths"] = norm_paths
+        self.config["active_stream_path"] = normalize_live_path(str(self.config.get("active_stream_path", norm_paths[0])))
+        if self.config["active_stream_path"] not in norm_paths:
+            self.config["active_stream_path"] = norm_paths[0]
+
+    def _ensure_stream_keys_dict(self):
+        old_sk = self.config.get("stream_keys", {})
+        new_sk = {}
+        for k, v in old_sk.items():
+            nk = normalize_live_path(str(k))
+            if isinstance(v, dict):
+                new_sk[nk] = {"enabled": bool(v.get("enabled", False)), "key": str(v.get("key", "")).strip().strip("/")}
+        for path in self.config.get("stream_paths", ["live/stream1"]):
+            if path not in new_sk:
+                new_sk[path] = {"enabled": False, "key": ""}
+        self.config["stream_keys"] = new_sk
+
+    def _get_launch_command_for_startup(self):
+        if getattr(sys, "frozen", False):
+            return f'"{sys.executable}" --minimized'
+        return f'"{sys.executable}" "{os.path.abspath(__file__)}" --minimized'
+
+    def _set_windows_autostart(self, enabled: bool):
+        if os.name != "nt" or winreg is None:
+            return
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_REG_KEY, 0, winreg.KEY_SET_VALUE) as key:
+                if enabled:
+                    winreg.SetValueEx(key, RUN_APP_NAME, 0, winreg.REG_SZ, self._get_launch_command_for_startup())
+                else:
+                    try:
+                        winreg.DeleteValue(key, RUN_APP_NAME)
+                    except FileNotFoundError:
+                        pass
+        except Exception as e:
+            self.log(f"[自启设置] 注册表更新失败: {e}")
+
+    def on_autostart_toggled(self):
+        enabled = self.var_auto_launch.get()
+        self.config["auto_launch_windows"] = enabled
+        self._set_windows_autostart(enabled)
+        self.save_config(silent=True)
+        self.log(f"[系统] 开机自启动已{'开启' if enabled else '关闭'}")
+
+    def on_hide_on_autostart_toggled(self):
+        enabled = self.var_hide_on_autostart.get()
+        self.config["hide_on_auto_launch"] = enabled
+        if self.var_auto_launch.get():
+            self._set_windows_autostart(True)
+        self.save_config(silent=True)
+        self.log(f"[系统] 开机自启自动隐藏已{'开启' if enabled else '关闭'}")
+
+    def hide_to_taskbar(self):
+        self.hide_to_tray()
+        if not HAS_PYSTRAY:
+            self.log("[提示] 未安装 pystray，已隐藏到任务栏；安装 pystray 可启用右下角托盘图标。")
+
+    def _find_external_app(self, candidates):
+        for p in candidates:
+            if p and os.path.exists(p):
+                return p
+        return ""
+
+    def launch_obs(self):
+        saved_obs = (self.config.get("obs_path") or "").strip()
+        candidates = [
+            saved_obs,
+            r"C:\Program Files\obs-studio\bin\64bit\obs64.exe",
+            r"C:\Program Files (x86)\obs-studio\bin\64bit\obs64.exe",
+            os.path.join(os.environ.get("ProgramFiles", ""), "obs-studio", "bin", "64bit", "obs64.exe"),
+        ]
+        exe = self._find_external_app(candidates)
+        if not exe:
+            picked = filedialog.askopenfilename(
+                parent=self.root,
+                title="定位 OBS 可执行文件 (obs64.exe)",
+                filetypes=[("OBS 可执行程序", "*.exe"), ("所有文件", "*.*")]
+            )
+            if not picked:
+                return
+            exe = picked
+            self.config["obs_path"] = exe
+            self.save_config(silent=True)
+        try:
+            subprocess.Popen([exe], cwd=os.path.dirname(exe))
+            self.log(f"[快捷启动] 已启动 OBS: {exe}")
+        except Exception as e:
+            messagebox.showerror("启动失败", f"无法打开 OBS：{e}")
+
+    def launch_vmix(self):
+        saved_vmix = (self.config.get("vmix_path") or "").strip()
+        candidates = [
+            saved_vmix,
+            r"C:\Program Files (x86)\vMix\vMix64.exe",
+            r"C:\Program Files\vMix\vMix64.exe",
+            r"C:\Program Files (x86)\vMix\vMix.exe",
+            r"C:\Program Files\vMix\vMix.exe",
+        ]
+        exe = self._find_external_app(candidates)
+        if not exe:
+            picked = filedialog.askopenfilename(
+                parent=self.root,
+                title="定位 vMix 可执行文件",
+                filetypes=[("vMix 可执行程序", "*.exe"), ("所有文件", "*.*")]
+            )
+            if not picked:
+                return
+            exe = picked
+            self.config["vmix_path"] = exe
+            self.save_config(silent=True)
+        try:
+            subprocess.Popen([exe], cwd=os.path.dirname(exe))
+            self.log(f"[快捷启动] 已启动 vMix: {exe}")
+        except Exception as e:
+            messagebox.showerror("启动失败", f"无法打开 vMix：{e}")
 
     def _get_target_host(self):
         mode = self.config.get("network_mode", "lan")
         if mode == "public_ip":
-            pub = self.config.get("public_ip", "").strip()
+            pub = self.ent_pub_ip.get().strip() if hasattr(self, "ent_pub_ip") else self.config.get("public_ip", "").strip()
             return pub if pub else self.local_ip
         if mode == "custom":
-            custom = self.config.get("custom_host", "").strip()
+            custom = self.ent_custom_host.get().strip() if hasattr(self, "ent_custom_host") else self.config.get("custom_host", "").strip()
             return custom if custom else self.local_ip
         return self.local_ip
 
+    def _read_right_spec_values(self):
+        res = self.sel_res.get() if hasattr(self, "sel_res") else self.config["video_audio_constraints"]["max_resolution"]
+        fps_str = self.sel_fps.get() if hasattr(self, "sel_fps") else str(self.config["video_audio_constraints"]["max_fps"])
+        try:
+            fps = int(fps_str)
+        except ValueError:
+            fps = 60
+
+        lat_raw = self.ent_latency.get().strip() if hasattr(self, "ent_latency") else str(self.config["low_latency_tuning"]["target_latency_ms"])
+        try:
+            latency_ms = max(30, min(200, int(lat_raw)))
+        except ValueError:
+            latency_ms = int(self.config["low_latency_tuning"].get("target_latency_ms", 150))
+
+        pub_ip = self.ent_pub_ip.get().strip() if hasattr(self, "ent_pub_ip") else self.config.get("public_ip", "")
+        custom_host = self.ent_custom_host.get().strip() if hasattr(self, "ent_custom_host") else self.config.get("custom_host", "")
+        return res, fps, latency_ms, pub_ip, custom_host
+
+    def sync_left_and_right(self, silent=False):
+        res, fps, latency_ms, pub_ip, custom_host = self._read_right_spec_values()
+        self.config["video_audio_constraints"]["max_resolution"] = res
+        self.config["video_audio_constraints"]["max_fps"] = fps
+        self.config["low_latency_tuning"]["target_latency_ms"] = latency_ms
+        self.config["low_latency_tuning"]["srt_latency_us"] = latency_ms * 500
+        self.config["public_ip"] = pub_ip
+        self.config["custom_host"] = custom_host
+
+        if hasattr(self, "lbl_hero_res"):
+            res_short = res.split(" ")[0]
+            self.lbl_hero_res.config(text=f"{res_short} {fps}fps")
+        if hasattr(self, "lbl_hero_lat"):
+            self.lbl_hero_lat.config(text=f"<{latency_ms}ms")
+
+        self.refresh_urls(silent=silent)
+
     def save_config(self, silent=False):
         try:
-            latency_ms = max(30, min(200, int(self.ent_latency.get().strip())))
+            res, fps, latency_ms, pub_ip, custom_host = self._read_right_spec_values()
+            self._save_current_stream_key_to_config()
 
             self.config["auto_start_on_launch"] = self.var_auto_start.get()
-            self.config["stream_key_enabled"] = self.var_key_enabled.get()
-            self.config["stream_key"] = self.ent_stream_key.get().strip()
-            self.config["public_ip"] = self.ent_pub_ip.get().strip()
-            self.config["custom_host"] = self.ent_custom_host.get().strip()
+            self.config["auto_launch_windows"] = self.var_auto_launch.get()
+            self.config["hide_on_auto_launch"] = self.var_hide_on_autostart.get()
+            self.config["public_ip"] = pub_ip
+            self.config["custom_host"] = custom_host
 
             self.config["protocols"]["rtmp_enabled"] = self.var_rtmp.get()
             self.config["protocols"]["rtmp_port"] = int(self.ent_rtmp_port.get().strip())
@@ -475,11 +942,9 @@ class WhiteCapsuleStreamGUI:
             self.config["protocols"]["srt_port"] = int(self.ent_srt_port.get().strip())
             self.config["protocols"]["rtsp_enabled"] = self.var_rtsp.get()
             self.config["protocols"]["rtsp_port"] = int(self.ent_rtsp_port.get().strip())
-            self.config["protocols"]["webrtc_enabled"] = self.var_webrtc.get()
-            self.config["protocols"]["webrtc_port"] = int(self.ent_webrtc_port.get().strip())
 
-            self.config["video_audio_constraints"]["max_resolution"] = self.sel_res.get()
-            self.config["video_audio_constraints"]["max_fps"] = int(self.sel_fps.get())
+            self.config["video_audio_constraints"]["max_resolution"] = res
+            self.config["video_audio_constraints"]["max_fps"] = fps
             self.config["low_latency_tuning"]["target_latency_ms"] = latency_ms
             self.config["low_latency_tuning"]["srt_latency_us"] = latency_ms * 500
 
@@ -487,7 +952,7 @@ class WhiteCapsuleStreamGUI:
                 json.dump(self.config, f, indent=2, ensure_ascii=False)
 
             self.generate_engine_yaml()
-            self.refresh_urls(silent=True)
+            self.sync_left_and_right(silent=True)
             if not silent:
                 self.log(f"[系统] 配置已保存至 {CONFIG_FILE}")
         except ValueError:
@@ -496,7 +961,6 @@ class WhiteCapsuleStreamGUI:
     def generate_engine_yaml(self):
         p = self.config["protocols"]
         t = self.config["low_latency_tuning"]
-        webrtc_port = int(p["webrtc_port"])
         yaml_content = f"""logLevel: info
 logDestinations: [stdout]
 
@@ -514,11 +978,7 @@ rtsp: {'yes' if p['rtsp_enabled'] else 'no'}
 rtspAddress: :{p['rtsp_port']}
 rtspTransports: [udp, multicast, tcp]
 
-webrtc: {'yes' if p['webrtc_enabled'] else 'no'}
-webrtcAddress: :{webrtc_port}
-webrtcLocalUDPAddress: :{webrtc_port}
-webrtcICEUDPMuxAddress: :{webrtc_port}
-
+webrtc: no
 hls: no
 
 paths:
@@ -531,271 +991,312 @@ paths:
 
     def _build_ui(self):
         root_wrap = tk.Frame(self.root, bg=BG_ROOT)
-        root_wrap.pack(fill="both", expand=True, padx=12, pady=10)
+        root_wrap.pack(fill="both", expand=True, padx=16, pady=14)
 
         header = tk.Frame(root_wrap, bg=BG_ROOT)
-        header.pack(fill="x", pady=(0, 8))
+        header.pack(fill="x", pady=(2, 10))
 
         tk.Label(
             header, text=f"Czq-流媒体推流控制台 · {APP_VERSION}",
-            bg=BG_ROOT, fg=TEXT_PRIMARY, font=("Microsoft YaHei", 14, "bold")
+            bg=BG_ROOT, fg=TEXT_PRIMARY, font=("Microsoft YaHei", 15, "bold")
         ).pack(side="left")
-
-        self.var_auto_start = tk.BooleanVar(value=self.config.get("auto_start_on_launch", True))
-        auto_box = tk.Frame(header, bg=BG_ROOT)
-        auto_box.pack(side="right", padx=(6, 0))
-        tk.Label(auto_box, text="启动自动开启", bg=BG_ROOT, fg=TEXT_MUTED, font=("Microsoft YaHei", 9, "bold")).pack(side="left", padx=(0, 6))
-        PillToggle(auto_box, self.var_auto_start, command=lambda: self.save_config(silent=True), width=46, height=24, parent_bg=BG_ROOT).pack(side="left")
 
         PillButton(
             header, text="保存配置", command=lambda: self.save_config(silent=False),
             bg_color=BG_CARD, hover_color=BG_PILL_HOVER, fg_color=TEXT_PRIMARY, border_color=BORDER_CARD,
-            height=30, padx=12, font=("Microsoft YaHei", 9, "bold"), parent_bg=BG_ROOT
+            height=32, padx=14, font=("Microsoft YaHei", 9, "bold"), parent_bg=BG_ROOT
+        ).pack(side="right")
+
+        PillButton(
+            header, text="隐藏任务栏", command=self.hide_to_taskbar,
+            bg_color=BG_CARD, hover_color=BG_PILL_HOVER, fg_color=TEXT_PRIMARY, border_color=BORDER_CARD,
+            height=32, padx=12, font=("Microsoft YaHei", 9, "bold"), parent_bg=BG_ROOT
         ).pack(side="right", padx=(0, 6))
 
-        # 第一行：状态卡片 + 画质/延迟卡片
-        row1 = tk.Frame(root_wrap, bg=BG_ROOT)
-        row1.pack(fill="x", pady=(0, 8))
+        PillButton(
+            header, text="打开 vMix", command=self.launch_vmix,
+            bg_color=BG_PILL, hover_color=BG_PILL_HOVER, fg_color=ACCENT_BLUE, border_color=BORDER_CARD,
+            height=32, padx=12, font=("Microsoft YaHei", 9, "bold"), parent_bg=BG_ROOT
+        ).pack(side="right", padx=(0, 6))
 
-        hero_card = LightCard(row1, radius=18)
-        hero_card.pack(side="left", fill="both", expand=True, padx=(0, 5))
-        hero_card.config(height=156)
+        PillButton(
+            header, text="打开 OBS", command=self.launch_obs,
+            bg_color=BG_PILL, hover_color=BG_PILL_HOVER, fg_color=ACCENT_BLUE, border_color=BORDER_CARD,
+            height=32, padx=12, font=("Microsoft YaHei", 9, "bold"), parent_bg=BG_ROOT
+        ).pack(side="right", padx=(0, 6))
+
+        row1 = tk.Frame(root_wrap, bg=BG_ROOT)
+        row1.pack(fill="x", pady=(0, 10))
+        row1.columnconfigure(0, weight=1, uniform="top_row")
+        row1.columnconfigure(1, weight=1, uniform="top_row")
+
+        hero_card = LightCard(row1, radius=20, pad_x=14, pad_y=16)
+        hero_card.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        hero_card.config(height=182)
 
         hero_in = hero_card.inner
         hero_left = tk.Frame(hero_in, bg=BG_CARD)
-        hero_left.pack(side="left", fill="both", expand=True)
+        hero_left.pack(side="left", fill="both", expand=True, pady=2)
 
         status_line = tk.Frame(hero_left, bg=BG_CARD)
         status_line.pack(anchor="w")
-        tk.Label(status_line, text="状态", bg=BG_CARD, fg=TEXT_MUTED, font=("Microsoft YaHei", 9, "bold")).pack(side="left", padx=(0, 6))
+        tk.Label(status_line, text="状态", bg=BG_CARD, fg=TEXT_MUTED, font=("Microsoft YaHei", 9, "bold")).pack(side="left", padx=(0, 8))
 
-        self.status_badge = tk.Canvas(status_line, width=78, height=24, bg=BG_CARD, highlightthickness=0, bd=0)
+        self.status_badge = tk.Canvas(status_line, width=84, height=26, bg=BG_CARD, highlightthickness=0, bd=0)
         self.status_badge.pack(side="left")
         self._draw_status_badge(False)
 
-        self.lbl_host_big = tk.Label(hero_left, text=self.local_ip, bg=BG_CARD, fg=TEXT_PRIMARY, font=("Consolas", 17, "bold"))
-        self.lbl_host_big.pack(anchor="w", pady=(6, 6))
+        self.lbl_host_big = tk.Label(hero_left, text=self.local_ip, bg=BG_CARD, fg=TEXT_PRIMARY, font=("Consolas", 20, "bold"))
+        self.lbl_host_big.pack(anchor="w", pady=(7, 7))
 
         badges_row = tk.Frame(hero_left, bg=BG_CARD)
         badges_row.pack(anchor="w")
-        for tag_text in ["4K 60fps", "H.265/H.264/AV1", "<200ms"]:
-            lbl = tk.Label(
-                badges_row, text=tag_text, bg=BG_PILL, fg=TEXT_MUTED,
-                font=("Microsoft YaHei", 8, "bold"), padx=8, pady=2
-            )
-            lbl.pack(side="left", padx=(0, 4))
-
-        meta_row = tk.Frame(hero_left, bg=BG_CARD)
-        meta_row.pack(anchor="w", pady=(8, 0))
-        self.lbl_uptime = tk.Label(meta_row, text="时长 00:00:00", bg=BG_CARD, fg=TEXT_MUTED, font=("Microsoft YaHei", 9))
-        self.lbl_uptime.pack(side="left", padx=(0, 12))
-        tk.Label(meta_row, text=f"内网: {self.local_ip}", bg=BG_CARD, fg=TEXT_MUTED, font=("Consolas", 9)).pack(side="left")
-
-        self.power_btn = tk.Canvas(hero_in, width=68, height=68, bg=BG_CARD, highlightthickness=0, bd=0, cursor="hand2")
-        self.power_btn.pack(side="right", padx=(6, 2), pady=24)
-        self.power_btn.bind("<Button-1>", lambda _e: self.toggle_server())
-        self._draw_power_button(False)
-
-        spec_card = LightCard(row1, radius=18)
-        spec_card.pack(side="right", fill="both", expand=True, padx=(5, 0))
-        spec_card.config(height=156)
-
-        spec_in = spec_card.inner
-        tk.Label(spec_in, text="画质、延迟与地址", bg=BG_CARD, fg=TEXT_PRIMARY, font=("Microsoft YaHei", 10, "bold")).pack(anchor="w", pady=(0, 5))
 
         v = self.config["video_audio_constraints"]
         t = self.config["low_latency_tuning"]
+        res_init = f"{v['max_resolution'].split(' ')[0]} {v['max_fps']}fps"
+        lat_init = f"<{t['target_latency_ms']}ms"
+
+        c_res = tk.Canvas(badges_row, width=106, height=26, bg=BG_CARD, highlightthickness=0, bd=0)
+        draw_shape(c_res, 106, 26, 13, fill=BG_PILL, parent_bg=BG_CARD, tag="bg")
+        self.lbl_hero_res = tk.Label(c_res, text=res_init, bg=BG_PILL, fg=TEXT_MUTED, font=("Microsoft YaHei", 8, "bold"))
+        c_res.create_window(53, 13, window=self.lbl_hero_res)
+        c_res.pack(side="left", padx=(0, 6))
+
+        c_enc = tk.Canvas(badges_row, width=124, height=26, bg=BG_CARD, highlightthickness=0, bd=0)
+        draw_shape(c_enc, 124, 26, 13, fill=BG_PILL, parent_bg=BG_CARD, tag="bg")
+        c_enc.create_text(62, 13, text="H.265 / H.264 / AV1", fill=TEXT_MUTED, font=("Microsoft YaHei", 8, "bold"))
+        c_enc.pack(side="left", padx=(0, 6))
+
+        c_lat = tk.Canvas(badges_row, width=74, height=26, bg=BG_CARD, highlightthickness=0, bd=0)
+        draw_shape(c_lat, 74, 26, 13, fill=BG_PILL, parent_bg=BG_CARD, tag="bg")
+        self.lbl_hero_lat = tk.Label(c_lat, text=lat_init, bg=BG_PILL, fg=TEXT_MUTED, font=("Microsoft YaHei", 8, "bold"))
+        c_lat.create_window(37, 13, window=self.lbl_hero_lat)
+        c_lat.pack(side="left")
+
+        meta_row = tk.Frame(hero_left, bg=BG_CARD)
+        meta_row.pack(anchor="w", pady=(9, 0))
+        self.lbl_uptime = tk.Label(meta_row, text="时长 00:00:00", bg=BG_CARD, fg=TEXT_MUTED, font=("Microsoft YaHei", 9))
+        self.lbl_uptime.pack(side="left", padx=(0, 14))
+        tk.Label(meta_row, text=f"内网: {self.local_ip}", bg=BG_CARD, fg=TEXT_MUTED, font=("Consolas", 9)).pack(side="left")
+
+        self.power_btn = tk.Canvas(hero_in, width=80, height=80, bg=BG_CARD, highlightthickness=0, bd=0, cursor="hand2")
+        self.power_btn.pack(side="right", padx=(8, 4), pady=24)
+        self.power_btn.bind("<Button-1>", lambda _e: self.toggle_server())
+        self._draw_power_button(False)
+
+        spec_card = LightCard(row1, radius=20, pad_x=14, pad_y=16)
+        spec_card.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        spec_card.config(height=182)
+
+        spec_in = spec_card.inner
+
+        top_spec = tk.Frame(spec_in, bg=BG_CARD)
+        top_spec.pack(fill="x", pady=(1, 8))
+        tk.Label(top_spec, text="画质、延迟与自启", bg=BG_CARD, fg=TEXT_PRIMARY, font=("Microsoft YaHei", 10, "bold")).pack(side="left")
+
+        self.var_auto_start = tk.BooleanVar(value=self.config.get("auto_start_on_launch", True))
+        self.var_auto_launch = tk.BooleanVar(value=self.config.get("auto_launch_windows", False))
+        self.var_hide_on_autostart = tk.BooleanVar(value=self.config.get("hide_on_auto_launch", False))
+
+        g_hide = tk.Frame(top_spec, bg=BG_CARD)
+        g_hide.pack(side="right")
+        tk.Label(g_hide, text="自启隐藏", bg=BG_CARD, fg=TEXT_MUTED, font=("Microsoft YaHei", 8, "bold")).pack(side="left", padx=(0, 4))
+        PillToggle(g_hide, self.var_hide_on_autostart, command=self.on_hide_on_autostart_toggled, width=38, height=20, parent_bg=BG_CARD).pack(side="left")
+
+        g_boot = tk.Frame(top_spec, bg=BG_CARD)
+        g_boot.pack(side="right", padx=(0, 10))
+        tk.Label(g_boot, text="开机自启", bg=BG_CARD, fg=TEXT_MUTED, font=("Microsoft YaHei", 8, "bold")).pack(side="left", padx=(0, 4))
+        PillToggle(g_boot, self.var_auto_launch, command=self.on_autostart_toggled, width=38, height=20, parent_bg=BG_CARD).pack(side="left")
+
+        g_auto = tk.Frame(top_spec, bg=BG_CARD)
+        g_auto.pack(side="right", padx=(0, 10))
+        tk.Label(g_auto, text="自动推流", bg=BG_CARD, fg=TEXT_MUTED, font=("Microsoft YaHei", 8, "bold")).pack(side="left", padx=(0, 4))
+        PillToggle(g_auto, self.var_auto_start, command=lambda: self.save_config(silent=True), width=38, height=20, parent_bg=BG_CARD).pack(side="left")
 
         r1 = tk.Frame(spec_in, bg=BG_CARD)
-        r1.pack(fill="x", pady=2)
-        tk.Label(r1, text="分辨率/帧率", bg=BG_CARD, fg=TEXT_MUTED, font=("Microsoft YaHei", 9)).pack(side="left")
+        r1.pack(fill="x", pady=3)
+        tk.Label(r1, text="分辨率 / 帧率", bg=BG_CARD, fg=TEXT_MUTED, font=("Microsoft YaHei", 9)).pack(side="left")
         self.sel_fps = PillSelect(
             r1, ["60", "50", "30", "24"], str(v["max_fps"]),
-            on_change=lambda _v: self.save_config(silent=True), width=62, height=28, parent_bg=BG_CARD
+            on_change=lambda _v: self.sync_left_and_right(silent=True), width=74, height=28, parent_bg=BG_CARD
         )
-        self.sel_fps.pack(side="right", padx=(4, 0))
+        self.sel_fps.pack(side="right", padx=(6, 0))
         self.sel_res = PillSelect(
             r1, ["3840x2160 (4K)", "2560x1440 (2K)", "1920x1080 (1080p)"], v["max_resolution"],
-            on_change=lambda _v: self.save_config(silent=True), width=128, height=28, parent_bg=BG_CARD
+            on_change=lambda _v: self.sync_left_and_right(silent=True), width=152, height=28, parent_bg=BG_CARD
         )
         self.sel_res.pack(side="right")
 
         r2 = tk.Frame(spec_in, bg=BG_CARD)
-        r2.pack(fill="x", pady=2)
-        tk.Label(r2, text="延迟/公网IP", bg=BG_CARD, fg=TEXT_MUTED, font=("Microsoft YaHei", 9)).pack(side="left")
-        PillButton(
+        r2.pack(fill="x", pady=3)
+        tk.Label(r2, text="延迟(ms) / 公网IP", bg=BG_CARD, fg=TEXT_MUTED, font=("Microsoft YaHei", 9)).pack(side="left")
+        self.btn_fetch_ip = PillButton(
             r2, text="获取IP", command=self.detect_public_ip,
             bg_color=BG_PILL, hover_color=BG_PILL_HOVER, fg_color=ACCENT_BLUE,
-            height=28, padx=8, font=("Microsoft YaHei", 8, "bold"), parent_bg=BG_CARD
-        ).pack(side="right", padx=(4, 0))
-        self.ent_pub_ip = PillEntry(r2, width=96, height=28, bg_pill=BG_PILL, parent_bg=BG_CARD, font=("Consolas", 9))
+            height=28, padx=11, font=("Microsoft YaHei", 8, "bold"), parent_bg=BG_CARD
+        )
+        self.ent_pub_ip = PillEntry(r2, width=124, height=28, bg_pill=BG_PILL, parent_bg=BG_CARD, font=("Consolas", 9))
         self.ent_pub_ip.set_text(self.config.get("public_ip", ""))
-        self.ent_pub_ip.pack(side="right", padx=(4, 0))
-        self.ent_latency = PillEntry(r2, width=48, height=28, bg_pill=BG_PILL, parent_bg=BG_CARD, font=("Consolas", 9))
+        self.ent_pub_ip.entry.bind("<KeyRelease>", lambda _e: self.sync_left_and_right(silent=True))
+
+        self.lan_info_holder = tk.Frame(r2, bg=BG_CARD)
+        self.lbl_lan_ip = tk.Label(self.lan_info_holder, text=f"IP {self.local_ip}", bg=BG_CARD, fg=TEXT_PRIMARY, font=("Consolas", 8, "bold"))
+        self.lbl_lan_ip.pack(side="right", padx=(6, 0))
+        self.lbl_lan_gw = tk.Label(self.lan_info_holder, text=f"网关 {self.gateway_ip}", bg=BG_CARD, fg=TEXT_MUTED, font=("Consolas", 8))
+        self.lbl_lan_gw.pack(side="right")
+
+        self.ent_latency = PillEntry(r2, width=56, height=28, bg_pill=BG_PILL, parent_bg=BG_CARD, font=("Consolas", 9))
         self.ent_latency.set_text(t["target_latency_ms"])
+        self.ent_latency.entry.bind("<KeyRelease>", lambda _e: self.sync_left_and_right(silent=True))
         self.ent_latency.pack(side="right")
 
         r3 = tk.Frame(spec_in, bg=BG_CARD)
-        r3.pack(fill="x", pady=2)
-        tk.Label(r3, text="模式/域名", bg=BG_CARD, fg=TEXT_MUTED, font=("Microsoft YaHei", 9)).pack(side="left")
-        self.ent_custom_host = PillEntry(r3, width=96, height=28, bg_pill=BG_PILL, parent_bg=BG_CARD, font=("Consolas", 9))
+        r3.pack(fill="x", pady=3)
+        tk.Label(r3, text="地址模式", bg=BG_CARD, fg=TEXT_MUTED, font=("Microsoft YaHei", 9)).pack(side="left")
+        self.ent_custom_host = PillEntry(r3, width=124, height=28, bg_pill=BG_PILL, parent_bg=BG_CARD, font=("Consolas", 9))
         self.ent_custom_host.set_text(self.config.get("custom_host", ""))
-        self.ent_custom_host.pack(side="right", padx=(4, 0))
+        self.ent_custom_host.entry.bind("<KeyRelease>", lambda _e: self.sync_left_and_right(silent=True))
+        self.ent_custom_host.pack(side="right", padx=(6, 0))
         self.mode_pills = {}
         for m_key, m_label in [("custom", "域名"), ("public_ip", "公网"), ("lan", "局域网")]:
             btn = PillButton(
                 r3, text=m_label, command=lambda k=m_key: self.set_network_mode(k),
-                height=28, padx=7, font=("Microsoft YaHei", 8, "bold"), parent_bg=BG_CARD
+                height=28, padx=10, font=("Microsoft YaHei", 8, "bold"), parent_bg=BG_CARD
             )
-            btn.pack(side="right", padx=(3, 0))
+            btn.pack(side="right", padx=(4, 0))
             self.mode_pills[m_key] = btn
         self._refresh_mode_pills()
 
-        # 第二行：4 个弹性协议卡片（横向拉窄时同步收缩，端口不被挤出）
         proto_grid = tk.Frame(root_wrap, bg=BG_ROOT)
-        proto_grid.pack(fill="x", pady=(0, 8))
+        proto_grid.pack(fill="x", pady=(0, 10))
+        for col_i in range(3):
+            proto_grid.columnconfigure(col_i, weight=1, uniform="proto")
 
         p = self.config["protocols"]
         self.var_rtmp = tk.BooleanVar(value=p["rtmp_enabled"])
         self.var_srt = tk.BooleanVar(value=p["srt_enabled"])
         self.var_rtsp = tk.BooleanVar(value=p["rtsp_enabled"])
-        self.var_webrtc = tk.BooleanVar(value=p["webrtc_enabled"])
 
         proto_items = [
             ("RTMP", self.var_rtmp, p["rtmp_port"]),
             ("SRT", self.var_srt, p["srt_port"]),
             ("RTSP", self.var_rtsp, p["rtsp_port"]),
-            ("WebRTC", self.var_webrtc, p["webrtc_port"]),
         ]
         self.port_widgets = {}
         for idx, (name, var, port) in enumerate(proto_items):
-            card = LightCard(proto_grid, radius=16)
-            card.pack(side="left", fill="both", expand=True, padx=(0 if idx == 0 else 4, 0 if idx == 3 else 4))
-            card.config(height=80)
+            pad_l = 0 if idx == 0 else 5
+            pad_r = 0 if idx == 2 else 5
+            card = LightCard(proto_grid, radius=18, pad_x=14, pad_y=12)
+            card.grid(row=0, column=idx, sticky="nsew", padx=(pad_l, pad_r))
+            card.config(height=86)
 
             cin = card.inner
             top_p = tk.Frame(cin, bg=BG_CARD)
-            top_p.pack(fill="x")
-            tk.Label(top_p, text=name, bg=BG_CARD, fg=TEXT_PRIMARY, font=("Microsoft YaHei", 9, "bold")).pack(side="left")
-            sw = PillToggle(top_p, var, command=lambda: self.save_config(silent=True), width=42, height=22, parent_bg=BG_CARD)
+            top_p.pack(fill="x", pady=(1, 0))
+            tk.Label(top_p, text=name, bg=BG_CARD, fg=TEXT_PRIMARY, font=("Microsoft YaHei", 10, "bold")).pack(side="left")
+            sw = PillToggle(top_p, var, command=lambda: self.save_config(silent=True), width=48, height=24, parent_bg=BG_CARD)
             sw.pack(side="right")
 
             bot_p = tk.Frame(cin, bg=BG_CARD)
-            bot_p.pack(fill="x", pady=(6, 0))
-            tk.Label(bot_p, text="端口", bg=BG_CARD, fg=TEXT_MUTED, font=("Microsoft YaHei", 8)).pack(side="left")
-            pe = PillEntry(bot_p, width=56, height=24, bg_pill=BG_PILL, parent_bg=BG_CARD, font=("Consolas", 9))
+            bot_p.pack(fill="x", pady=(8, 1))
+            tk.Label(bot_p, text="端口", bg=BG_CARD, fg=TEXT_MUTED, font=("Microsoft YaHei", 9)).pack(side="left")
+            pe = PillEntry(bot_p, width=96, height=26, bg_pill=BG_PILL, parent_bg=BG_CARD, font=("Consolas", 9))
             pe.set_text(port)
-            pe.pack(side="right", fill="x", expand=True, padx=(6, 0))
+            pe.entry.bind("<KeyRelease>", lambda _e: self.sync_left_and_right(silent=True))
+            pe.pack(side="right")
             self.port_widgets[name] = pe
 
         self.ent_rtmp_port = self.port_widgets["RTMP"]
         self.ent_srt_port = self.port_widgets["SRT"]
         self.ent_rtsp_port = self.port_widgets["RTSP"]
-        self.ent_webrtc_port = self.port_widgets["WebRTC"]
 
-        # 第三行：多路流 + 推流密钥开关/输入框 + 推/拉流地址
-        stream_card = LightCard(root_wrap, radius=18)
-        stream_card.pack(fill="x", pady=(0, 8))
+        stream_card = LightCard(root_wrap, radius=20, pad_x=14, pad_y=13)
+        stream_card.pack(fill="x", pady=(0, 10))
+        stream_card.config(height=330)
 
         sin = stream_card.inner
         bar_top = tk.Frame(sin, bg=BG_CARD)
-        bar_top.pack(fill="x", pady=(0, 6))
+        bar_top.pack(fill="x", pady=(1, 7))
 
-        tk.Label(bar_top, text="多路流", bg=BG_CARD, fg=TEXT_PRIMARY, font=("Microsoft YaHei", 10, "bold")).pack(side="left", padx=(0, 8))
+        tk.Label(bar_top, text="多路流", bg=BG_CARD, fg=TEXT_PRIMARY, font=("Microsoft YaHei", 11, "bold")).pack(side="left", padx=(0, 10))
+
         self.pill_bar_holder = tk.Frame(bar_top, bg=BG_CARD)
-        self.pill_bar_holder.pack(side="left", fill="x", expand=True)
+        self.pill_bar_holder.pack(side="left")
 
         PillButton(
-            bar_top, text="↻ 刷新", command=self.refresh_urls,
+            bar_top, text="↻ 刷新", command=self.sync_left_and_right,
             bg_color=ACCENT_BLUE, hover_color=ACCENT_BLUE_HOVER, fg_color="#FFFFFF",
-            height=28, padx=10, font=("Microsoft YaHei", 8, "bold"), parent_bg=BG_CARD
+            height=30, padx=14, font=("Microsoft YaHei", 9, "bold"), parent_bg=BG_CARD
         ).pack(side="right")
 
         PillButton(
             bar_top, text="- 删除", command=self.remove_current_stream,
             bg_color=BG_PILL, hover_color=RED_BG, fg_color=TEXT_MUTED, border_color=BORDER_CARD,
-            height=28, padx=9, font=("Microsoft YaHei", 8, "bold"), parent_bg=BG_CARD
-        ).pack(side="right", padx=(0, 4))
+            height=30, padx=12, font=("Microsoft YaHei", 9, "bold"), parent_bg=BG_CARD
+        ).pack(side="right", padx=(0, 6))
 
         PillButton(
             bar_top, text="+ 新增流", command=self.add_stream_dialog,
             bg_color=BG_PILL, hover_color=BG_PILL_HOVER, fg_color=TEXT_PRIMARY, border_color=BORDER_CARD,
-            height=28, padx=9, font=("Microsoft YaHei", 8, "bold"), parent_bg=BG_CARD
-        ).pack(side="right", padx=(0, 4))
+            height=30, padx=12, font=("Microsoft YaHei", 9, "bold"), parent_bg=BG_CARD
+        ).pack(side="right", padx=(0, 6))
 
-        # 启用密钥推流开关行
-        key_ctrl_row = tk.Frame(sin, bg=BG_CARD)
-        key_ctrl_row.pack(fill="x", pady=(0, 4))
-        self.var_key_enabled = tk.BooleanVar(value=self.config.get("stream_key_enabled", False))
-        PillToggle(
-            key_ctrl_row, self.var_key_enabled,
-            command=lambda: self._on_key_toggle_changed(initial=False),
-            width=44, height=24, parent_bg=BG_CARD
-        ).pack(side="left")
-        tk.Label(
-            key_ctrl_row, text="启用密钥推流",
-            bg=BG_CARD, fg=TEXT_PRIMARY, font=("Microsoft YaHei", 9, "bold")
-        ).pack(side="left", padx=(8, 0))
-        tk.Label(
-            key_ctrl_row, text="（推流地址不变，拉流地址自动追加 /推流密钥）",
-            bg=BG_CARD, fg=TEXT_MUTED, font=("Microsoft YaHei", 8)
-        ).pack(side="left", padx=(6, 0))
+        key_row = tk.Frame(sin, bg=BG_CARD)
+        key_row.pack(fill="x", pady=(0, 6))
 
-        # 推流密钥输入框行（仅勾选“启用密钥推流”时显示）
-        self.key_input_row = tk.Frame(sin, bg=BG_CARD)
-        tk.Label(
-            self.key_input_row, text="推流密钥",
-            bg=BG_CARD, fg=ACCENT_BLUE, font=("Microsoft YaHei", 9, "bold"), width=14, anchor="w"
-        ).pack(side="left")
-        self.ent_stream_key = PillEntry(self.key_input_row, width=320, height=28, bg_pill=BG_PILL, parent_bg=BG_CARD, font=("Consolas", 9))
-        self.ent_stream_key.set_text(self.config.get("stream_key", ""))
-        self.ent_stream_key.pack(side="left", fill="x", expand=True, padx=(6, 6))
-        self.ent_stream_key.entry.bind("<KeyRelease>", lambda _e: self._on_key_typing())
-        PillButton(
-            self.key_input_row, text="应用密钥", command=self.apply_stream_key,
-            bg_color=ACCENT_BLUE, hover_color=ACCENT_BLUE_HOVER, fg_color="#FFFFFF",
-            height=28, padx=12, font=("Microsoft YaHei", 8, "bold"), parent_bg=BG_CARD
-        ).pack(side="right")
+        key_tag_c = tk.Canvas(key_row, width=172, height=28, bg=BG_CARD, highlightthickness=0, bd=0)
+        key_tag_c.pack(side="left")
+        draw_shape(key_tag_c, 168, 28, 14, fill=BG_PILL, parent_bg=BG_CARD, outline=BORDER_CARD, width=1, tag="bg")
+        self.var_cur_key_enabled = tk.BooleanVar(value=False)
+        sw_key = PillToggle(key_tag_c, self.var_cur_key_enabled, command=self._on_cur_stream_key_changed, width=38, height=20, parent_bg=BG_PILL)
+        key_tag_c.create_window(27, 14, window=sw_key)
+        self.lbl_cur_key_title = tk.Label(key_tag_c, text="拉流密钥", bg=BG_PILL, fg=TEXT_PRIMARY, font=("Microsoft YaHei", 8, "bold"))
+        key_tag_c.create_window(112, 14, window=self.lbl_cur_key_title)
+
+        self.ent_cur_stream_key = PillEntry(key_row, width=320, height=28, bg_pill=BG_PILL, parent_bg=BG_CARD, font=("Consolas", 9))
+        self.ent_cur_stream_key.entry.bind("<KeyRelease>", lambda _e: self._on_cur_stream_key_changed())
+        self.ent_cur_stream_key.pack(side="left", fill="x", expand=True, padx=(8, 8))
+
+        hint_pill = tk.Canvas(key_row, width=136, height=28, bg=BG_CARD, highlightthickness=0, bd=0)
+        hint_pill.pack(side="right")
+        draw_shape(hint_pill, 136, 28, 14, fill=BG_PILL, parent_bg=BG_CARD, outline=BORDER_CARD, width=1, tag="bg")
+        hint_pill.create_text(68, 14, text="仅拉流追加 /密钥", fill=TEXT_MUTED, font=("Microsoft YaHei", 8, "bold"))
 
         url_defs = [
-            ("push_rtmp", "推流 · RTMP", ACCENT_BLUE),
-            ("push_srt", "推流 · SRT", ACCENT_BLUE),
-            ("push_rtsp", "推流 · RTSP", ACCENT_BLUE),
-            ("pull_srt", "拉流 · SRT", GREEN_FG),
-            ("pull_rtsp", "拉流 · RTSP", GREEN_FG),
-            ("pull_rtmp", "拉流 · RTMP", GREEN_FG),
+            ("push_rtmp", "推流 · RTMP", PUSH_PILL_BG, PUSH_DOT, "#93C5FD", "#1E3A8A"),
+            ("push_srt", "推流 · SRT", PUSH_PILL_BG, PUSH_DOT, "#93C5FD", "#1E3A8A"),
+            ("push_rtsp", "推流 · RTSP", PUSH_PILL_BG, PUSH_DOT, "#93C5FD", "#1E3A8A"),
+            ("pull_srt", "拉流 · SRT", PULL_PILL_BG, PULL_DOT, "#FDBA74", "#7C2D12"),
+            ("pull_rtsp", "拉流 · RTSP", PULL_PILL_BG, PULL_DOT, "#FDBA74", "#7C2D12"),
+            ("pull_rtmp", "拉流 · RTMP", PULL_PILL_BG, PULL_DOT, "#FDBA74", "#7C2D12"),
         ]
         self.url_entries = {}
-        for key, label_txt, dot_col in url_defs:
+        for key, label_txt, pill_bg, dot_col, border_col, txt_col in url_defs:
             row = tk.Frame(sin, bg=BG_CARD)
             row.pack(fill="x", pady=2)
 
-            lbl_tag = tk.Label(
-                row, text=f"● {label_txt}", bg=BG_PILL, fg=dot_col,
-                font=("Microsoft YaHei", 8, "bold"), width=14, anchor="w", padx=6, pady=4
-            )
-            lbl_tag.pack(side="left")
+            tag_c = tk.Canvas(row, width=172, height=30, bg=BG_CARD, highlightthickness=0, bd=0)
+            tag_c.pack(side="left")
+            draw_shape(tag_c, 168, 30, 15, fill=pill_bg, parent_bg=BG_CARD, outline=border_col, width=1, tag="bg")
+            tag_c.create_oval(11, 12, 18, 19, fill=dot_col, outline=dot_col)
+            tag_c.create_text(25, 15, text=label_txt, anchor="w", fill=txt_col, font=("Microsoft YaHei", 9, "bold"))
 
-            pe = PillEntry(row, width=260, height=28, readonly=True, bg_pill=BG_PILL, parent_bg=BG_CARD, font=("Consolas", 9))
-            pe.pack(side="left", fill="x", expand=True, padx=(6, 6))
+            pe = PillEntry(row, width=480, height=30, readonly=True, bg_pill=BG_PILL, parent_bg=BG_CARD, font=("Consolas", 9))
+            pe.pack(side="left", fill="x", expand=True, padx=(8, 8))
             self.url_entries[key] = pe
 
             PillButton(
                 row, text="复制", command=lambda k=key: self.copy_url(k),
                 bg_color=BG_PILL, hover_color=ACCENT_BLUE, fg_color=TEXT_PRIMARY, border_color=BORDER_CARD,
-                height=28, padx=12, font=("Microsoft YaHei", 8, "bold"), parent_bg=BG_CARD
+                height=30, padx=16, font=("Microsoft YaHei", 9, "bold"), parent_bg=BG_CARD
             ).pack(side="right")
 
-        # 动态调整 stream_card 高度以容纳密钥行
-        self.stream_card = stream_card
-        self.stream_card.config(height=275)
-
-        # 第四行：运行日志卡片（随窗口上下拉动自动伸缩）
-        log_card = LightCard(root_wrap, radius=18)
+        log_card = LightCard(root_wrap, radius=20, pad_x=14, pad_y=12)
         log_card.pack(fill="both", expand=True)
 
         lin = log_card.inner
-        tk.Label(lin, text="实时引擎日志", bg=BG_CARD, fg=TEXT_PRIMARY, font=("Microsoft YaHei", 10, "bold")).pack(anchor="w", pady=(0, 4))
+        tk.Label(lin, text="实时引擎日志", bg=BG_CARD, fg=TEXT_PRIMARY, font=("Microsoft YaHei", 11, "bold")).pack(anchor="w", pady=(1, 5))
 
         self.txt_log = tk.Text(
             lin,
@@ -811,26 +1312,45 @@ paths:
         )
         self.txt_log.pack(fill="both", expand=True)
 
-    def _on_key_toggle_changed(self, initial=False):
-        enabled = self.var_key_enabled.get()
-        if enabled:
-            self.key_input_row.pack(fill="x", pady=(2, 4))
-            self.stream_card.config(height=312)
+    def _apply_network_mode_ui(self):
+        mode = self.config.get("network_mode", "lan")
+        self.local_ip = get_local_ip()
+        self.gateway_ip = get_gateway_ip()
+        self.lbl_lan_ip.config(text=f"IP {self.local_ip}")
+        self.lbl_lan_gw.config(text=f"网关 {self.gateway_ip}")
+
+        self.btn_fetch_ip.pack_forget()
+        self.ent_pub_ip.pack_forget()
+        self.lan_info_holder.pack_forget()
+
+        if mode == "lan":
+            self.lan_info_holder.pack(side="right", padx=(6, 0))
         else:
-            self.key_input_row.pack_forget()
-            self.stream_card.config(height=275)
-        if not initial:
-            self.config["stream_key_enabled"] = enabled
-            self.refresh_urls(silent=True)
+            self.btn_fetch_ip.pack(side="right", padx=(6, 0))
+            self.ent_pub_ip.pack(side="right", padx=(6, 0))
+            if mode == "public_ip" and not self.ent_pub_ip.get().strip():
+                self.detect_public_ip()
 
-    def _on_key_typing(self):
-        self.config["stream_key"] = self.ent_stream_key.get().strip()
+    def _load_active_stream_key_ui(self):
+        self._ensure_stream_keys_dict()
+        active = self.config.get("active_stream_path", "live/stream1")
+        item = self.config["stream_keys"].get(active, {"enabled": False, "key": ""})
+        suffix = active.split("/", 1)[1] if "/" in active else active
+        self.lbl_cur_key_title.config(text=f"{suffix}密钥")
+        self.var_cur_key_enabled.set(bool(item.get("enabled", False)))
+        self.ent_cur_stream_key.set_text(item.get("key", ""))
+
+    def _save_current_stream_key_to_config(self):
+        self._ensure_stream_keys_dict()
+        active = self.config.get("active_stream_path", "live/stream1")
+        self.config["stream_keys"][active] = {
+            "enabled": bool(self.var_cur_key_enabled.get()),
+            "key": self.ent_cur_stream_key.get().strip().strip("/")
+        }
+
+    def _on_cur_stream_key_changed(self):
+        self._save_current_stream_key_to_config()
         self.refresh_urls(silent=True)
-
-    def apply_stream_key(self):
-        self.config["stream_key_enabled"] = self.var_key_enabled.get()
-        self.config["stream_key"] = self.ent_stream_key.get().strip()
-        self.refresh_urls(silent=False)
 
     def _refresh_mode_pills(self):
         cur = self.config.get("network_mode", "lan")
@@ -844,8 +1364,9 @@ paths:
     def set_network_mode(self, mode):
         self.config["network_mode"] = mode
         self._refresh_mode_pills()
+        self._apply_network_mode_ui()
         self.save_config(silent=True)
-        self.refresh_urls(silent=False)
+        self.sync_left_and_right(silent=False)
 
     def detect_public_ip(self):
         self.log("[公网] 正在查询本机公网 IP...")
@@ -860,8 +1381,9 @@ paths:
             self.config["public_ip"] = ip
             self.config["network_mode"] = "public_ip"
             self._refresh_mode_pills()
+            self._apply_network_mode_ui()
             self.save_config(silent=True)
-            self.refresh_urls(silent=False)
+            self.sync_left_and_right(silent=False)
             self.log(f"[公网] 已获取公网 IP: {ip}")
         else:
             self.log("[公网] 未能自动获取公网 IP，可手动填写或使用域名/映射地址。")
@@ -871,20 +1393,20 @@ paths:
         bg = GREEN_BG if running else RED_BG
         fg = GREEN_FG if running else RED_FG
         txt = "运行中" if running else "已停止"
-        draw_shape(self.status_badge, 78, 24, 12, fill=bg, parent_bg=BG_CARD, tag="bg")
-        self.status_badge.create_oval(10, 9, 16, 15, fill=fg, outline=fg, tags="txt")
-        self.status_badge.create_text(47, 12, text=txt, fill=fg, font=("Microsoft YaHei", 8, "bold"), tags="txt")
+        draw_shape(self.status_badge, 84, 26, 13, fill=bg, parent_bg=BG_CARD, tag="bg")
+        self.status_badge.create_oval(12, 10, 19, 17, fill=fg, outline=fg, tags="txt")
+        self.status_badge.create_text(50, 13, text=txt, fill=fg, font=("Microsoft YaHei", 9, "bold"), tags="txt")
 
     def _draw_power_button(self, running: bool):
         self.power_btn.delete("icon")
         bg = ACCENT_BLUE if running else "#E2E8F0"
         icon_col = "#FFFFFF" if running else TEXT_PRIMARY
-        draw_shape(self.power_btn, 66, 66, 33, fill=bg, parent_bg=BG_CARD, tag="bg")
+        draw_shape(self.power_btn, 76, 76, 38, fill=bg, parent_bg=BG_CARD, tag="bg")
         if running:
-            self.power_btn.create_rectangle(26, 23, 31, 43, fill=icon_col, outline="", tags="icon")
-            self.power_btn.create_rectangle(35, 23, 40, 43, fill=icon_col, outline="", tags="icon")
+            self.power_btn.create_rectangle(30, 27, 35, 49, fill=icon_col, outline="", tags="icon")
+            self.power_btn.create_rectangle(41, 27, 46, 49, fill=icon_col, outline="", tags="icon")
         else:
-            self.power_btn.create_polygon(28, 22, 28, 44, 46, 33, fill=icon_col, outline="", tags="icon")
+            self.power_btn.create_polygon(32, 26, 32, 50, 52, 38, fill=icon_col, outline="", tags="icon")
 
     def rebuild_stream_pills(self):
         for child in self.pill_bar_holder.winfo_children():
@@ -906,31 +1428,34 @@ paths:
                 hover_color=ACCENT_BLUE_HOVER if is_active else BG_PILL_HOVER,
                 fg_color="#FFFFFF" if is_active else TEXT_MUTED,
                 border_color="" if is_active else BORDER_CARD,
-                height=28,
-                padx=10,
-                font=("Consolas", 8, "bold"),
+                height=30,
+                padx=14,
+                font=("Consolas", 9, "bold"),
                 parent_bg=BG_CARD
-            ).pack(side="left", padx=(0, 4))
+            ).pack(side="left", padx=(0, 6))
 
     def select_stream_path(self, path):
+        self._save_current_stream_key_to_config()
         self.config["active_stream_path"] = path
         self.rebuild_stream_pills()
+        self._load_active_stream_key_ui()
         self.refresh_urls(silent=False)
 
     def add_stream_dialog(self):
-        new_path = simpledialog.askstring("新增流通道", "请输入新的流路径（例如 live/cam4）：", parent=self.root)
-        if not new_path:
+        dlg = StreamNameDialog(self.root, title="新增流通道", initial_suffix="")
+        full_path = dlg.result
+        if not full_path:
             return
-        clean = new_path.strip().lstrip("/")
-        if not clean:
-            return
+        self._save_current_stream_key_to_config()
         paths = self.config.get("stream_paths", [])
-        if clean not in paths:
-            paths.append(clean)
+        if full_path not in paths:
+            paths.append(full_path)
+        self._ensure_stream_keys_dict()
         self.config["stream_paths"] = paths
-        self.config["active_stream_path"] = clean
+        self.config["active_stream_path"] = full_path
         self.save_config(silent=True)
         self.rebuild_stream_pills()
+        self._load_active_stream_key_ui()
         self.refresh_urls(silent=False)
 
     def remove_current_stream(self):
@@ -945,10 +1470,11 @@ paths:
         self.config["active_stream_path"] = paths[0]
         self.save_config(silent=True)
         self.rebuild_stream_pills()
+        self._load_active_stream_key_ui()
         self.refresh_urls(silent=False)
 
     def refresh_urls(self, silent=False):
-        active_path = self.config.get("active_stream_path", "live/stream1").lstrip("/")
+        active_path = normalize_live_path(self.config.get("active_stream_path", "live/stream1"))
         host = self._get_target_host()
         self.lbl_host_big.config(text=host)
 
@@ -960,8 +1486,10 @@ paths:
         except ValueError:
             srt_lat = 75000
 
-        key_enabled = self.var_key_enabled.get() if hasattr(self, "var_key_enabled") else self.config.get("stream_key_enabled", False)
-        stream_key = (self.ent_stream_key.get().strip() if hasattr(self, "ent_stream_key") else self.config.get("stream_key", "")).strip("/")
+        self._ensure_stream_keys_dict()
+        key_cfg = self.config["stream_keys"].get(active_path, {"enabled": False, "key": ""})
+        key_enabled = bool(key_cfg.get("enabled", False))
+        stream_key = str(key_cfg.get("key", "")).strip().strip("/")
         key_suffix = f"/{stream_key}" if (key_enabled and stream_key) else ""
 
         urls = {
@@ -1002,6 +1530,11 @@ paths:
             messagebox.showerror("缺少引擎文件", f"未找到 {ENGINE_BIN}，请将其放在程序同级目录下。")
             return
 
+        killed = terminate_orphan_media_processes()
+        if killed:
+            self.log(f"[进程清理] 检测到残留引擎进程已结束: {', '.join(killed)}")
+
+        self._intentional_stop = False
         self.save_config(silent=True)
         try:
             creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
@@ -1021,6 +1554,14 @@ paths:
             threading.Thread(target=self._read_output, daemon=True).start()
         except Exception as e:
             messagebox.showerror("启动失败", str(e))
+
+    def _monitor_engine_health(self):
+        if self.process is not None and self.process.poll() is not None and not self._intentional_stop:
+            self.process = None
+            killed = terminate_orphan_media_processes()
+            self.log(f"[异常保护] 检测到引擎异常退出，已执行残留进程清理 ({killed or '无残留'})。")
+            self._on_process_exit()
+        self.root.after(1500, self._monitor_engine_health)
 
     def _tick_uptime(self):
         if self.process and self.process.poll() is None and self.start_ts:
@@ -1046,16 +1587,29 @@ paths:
         self.log("[停止] 流媒体引擎已停止。")
 
     def stop_server(self):
+        self._intentional_stop = True
         if self.process and self.process.poll() is None:
-            self.process.terminate()
+            try:
+                self.process.terminate()
+                self.process.wait(timeout=2)
+            except Exception:
+                pass
             self.process = None
+        terminate_orphan_media_processes()
 
     def on_closing(self):
         self.stop_server()
+        if self.tray_icon is not None:
+            try:
+                self.tray_icon.stop()
+            except Exception:
+                pass
+            self.tray_icon = None
         self.root.destroy()
 
 
 if __name__ == "__main__":
+    start_hidden_flag = "--minimized" in sys.argv
     root = tk.Tk()
-    app = WhiteCapsuleStreamGUI(root)
+    app = WhiteCapsuleStreamGUI(root, start_hidden=start_hidden_flag)
     root.mainloop()

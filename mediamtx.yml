@@ -15,9 +15,7 @@ rtsp: yes
 rtspAddress: :8554
 rtspTransports: [udp, multicast, tcp]
 
-webrtc: yes
-webrtcAddress: :8889
-
+webrtc: no
 hls: no
 
 paths:

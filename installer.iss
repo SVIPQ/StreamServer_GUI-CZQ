@@ -54,7 +54,46 @@ Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"
 
 [Run]
 Filename: "{app}\{#MyAppExeBase}_{#AppVersion}.exe"; Description: "立即启动 {#MyAppName}"; Flags: nowait runasoriginaluser
+
 [Code]
+procedure RemovePreviousVersion();
+var
+  UninstallPath: string;
+  ResultCode: Integer;
+  PfDir: string;
+begin
+  // 1. 若存在已注册的旧版本卸载程序，先执行静默卸载
+  if RegQueryStringValue(
+    HKLM,
+    'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{8E6B3A7A-6C4E-4C1E-9B2A-5F1A7D9C2E01}_is1',
+    'UninstallString',
+    UninstallPath
+  ) then
+  begin
+    UninstallPath := RemoveQuotes(UninstallPath);
+    if FileExists(UninstallPath) then
+      Exec(UninstallPath, '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end;
+
+  // 2. 删除 Program Files 下其他旧版本目录，避免多版本残留
+  PfDir := ExpandConstant('{autopf}');
+  if DirExists(PfDir) then
+  begin
+    Exec(
+      'cmd.exe',
+      '/C for /d %d in ("' + PfDir + '\{#MyAppExeBase}_*") do @if /I not "%~fd"=="' + ExpandConstant('{app}') + '" rmdir /s /q "%~fd"',
+      '',
+      SW_HIDE,
+      ewWaitUntilTerminated,
+      ResultCode
+    );
+  end;
+
+  // 3. 清理残留的旧版桌面与开始菜单快捷方式
+  DeleteFile(ExpandConstant('{autodesktop}\{#MyAppName}*.lnk'));
+  DelTree(ExpandConstant('{group}\{#MyAppName}*'), True, True, True);
+end;
+
 function InitializeSetup(): Boolean;
 var
   ResultCode: Integer;
@@ -62,5 +101,7 @@ begin
   // 安装前自动关闭可能正在运行的旧版控制台与 MediaMTX 引擎，避免文件被占用
   Exec('taskkill.exe', '/F /IM {#MyAppExeBase}*.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/F /IM mediamtx.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+
+  RemovePreviousVersion();
   Result := True;
 end;
