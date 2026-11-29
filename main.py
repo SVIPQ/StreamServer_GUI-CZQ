@@ -871,9 +871,10 @@ class WhiteCapsuleStreamGUI:
             )
             if not picked:
                 return
-            exe = picked
-            self.config["obs_path"] = exe
+            self.config["obs_path"] = picked
             self.save_config(silent=True)
+            self.log(f"[路径已保存] OBS 路径设置为: {picked}")
+            return
         try:
             subprocess.Popen([exe], cwd=os.path.dirname(exe))
             self.log(f"[快捷启动] 已启动 OBS: {exe}")
@@ -898,9 +899,10 @@ class WhiteCapsuleStreamGUI:
             )
             if not picked:
                 return
-            exe = picked
-            self.config["vmix_path"] = exe
+            self.config["vmix_path"] = picked
             self.save_config(silent=True)
+            self.log(f"[路径已保存] vMix 路径设置为: {picked}")
+            return
         try:
             subprocess.Popen([exe], cwd=os.path.dirname(exe))
             self.log(f"[快捷启动] 已启动 vMix: {exe}")
