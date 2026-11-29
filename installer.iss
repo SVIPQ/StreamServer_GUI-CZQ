@@ -52,9 +52,6 @@ Name: "{autodesktop}\Czq-流媒体推流控制台 {#AppVersion}"; Filename: "{ap
 Name: "{group}\Czq-流媒体推流控制台 {#AppVersion}"; Filename: "{app}\{#MyAppExeBase}_{#AppVersion}.exe"; WorkingDir: "{app}"
 Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"
 
-[Run]
-Filename: "{app}\{#MyAppExeBase}_{#AppVersion}.exe"; Description: "立即启动 {#MyAppName}"; Flags: nowait runasoriginaluser
-
 [Code]
 procedure KillRunningProcesses();
 var

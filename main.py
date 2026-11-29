@@ -621,8 +621,35 @@ class WhiteCapsuleStreamGUI:
     def _center_window_on_screen(self):
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
-        x = max(0, (sw - self.win_w) // 2)
-        y = max(0, (sh - self.win_h) // 2)
+        work_left, work_top, work_right, work_bottom = 0, 0, sw, max(0, sh - 48)
+
+        if os.name == "nt":
+            try:
+                class RECT(ctypes.Structure):
+                    _fields_ = [
+                        ("left", ctypes.c_long),
+                        ("top", ctypes.c_long),
+                        ("right", ctypes.c_long),
+                        ("bottom", ctypes.c_long),
+                    ]
+
+                rect = RECT()
+                SPI_GETWORKAREA = 0x0030
+                if ctypes.windll.user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(rect), 0):
+                    work_left = rect.left
+                    work_top = rect.top
+                    work_right = rect.right
+                    work_bottom = rect.bottom
+            except Exception:
+                pass
+
+        work_w = max(self.win_w, work_right - work_left)
+        work_h = max(self.win_h, work_bottom - work_top)
+
+        x = work_left + max(0, (work_w - self.win_w) // 2)
+        centered_y = work_top + max(0, (work_h - self.win_h) // 2)
+        # 在工作区居中的基础上再往上挪一点，避免视觉偏下
+        y = max(work_top + 6, centered_y - 24)
         self.root.geometry(f"{self.win_w}x{self.win_h}+{x}+{y}")
 
     def show_from_tray(self):
@@ -1008,7 +1035,7 @@ paths:
         ).pack(side="right")
 
         PillButton(
-            header, text="隐藏任务栏", command=self.hide_to_taskbar,
+            header, text="隐藏为小图标", command=self.hide_to_taskbar,
             bg_color=BG_CARD, hover_color=BG_PILL_HOVER, fg_color=TEXT_PRIMARY, border_color=BORDER_CARD,
             height=32, padx=12, font=("Microsoft YaHei", 9, "bold"), parent_bg=BG_ROOT
         ).pack(side="right", padx=(0, 6))
