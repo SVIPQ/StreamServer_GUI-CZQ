@@ -19,9 +19,9 @@ jobs:
           if (Test-Path "VERSION") {
             $v = (Get-Content "VERSION" -Raw).Trim()
           } else {
-            $v = "v1.0.2"
+            $v = "v2.0.0.2"
           }
-          if ([string]::IsNullOrWhiteSpace($v)) { $v = "v1.0.2" }
+          if ([string]::IsNullOrWhiteSpace($v)) { $v = "v2.0.0.2" }
           "version=$v" >> $env:GITHUB_OUTPUT
 
       - name: Set up Python
