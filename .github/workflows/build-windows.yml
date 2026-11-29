@@ -1,4 +1,4 @@
-name: Build Windows EXE
+name: Build Windows EXE and Installer
 
 on:
   push:
@@ -12,6 +12,18 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      - name: Read version from VERSION file
+        id: ver
+        shell: pwsh
+        run: |
+          if (Test-Path "VERSION") {
+            $v = (Get-Content "VERSION" -Raw).Trim()
+          } else {
+            $v = "v1.0.2"
+          }
+          if ([string]::IsNullOrWhiteSpace($v)) { $v = "v1.0.2" }
+          "version=$v" >> $env:GITHUB_OUTPUT
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -22,6 +34,11 @@ jobs:
           python -m pip install --upgrade pip
           pip install pillow pyinstaller
 
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          choco install innosetup -y
+
       - name: Download latest MediaMTX Windows binary
         shell: pwsh
         run: |
@@ -31,23 +48,27 @@ jobs:
           Expand-Archive "mediamtx_win.zip" -DestinationPath "mtx_extract" -Force
           Copy-Item "mtx_extract\mediamtx.exe" -Destination "." -Force
 
-      - name: Build EXE with PyInstaller
+      - name: Build EXE and Installer
         shell: pwsh
         run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          $baseName = "Czq-流媒体推流控制台"
+          $pkgName = "${baseName}_$v"
           $iconArg = @()
           if (Test-Path "app.ico") {
             $iconArg = @("--icon", "app.ico", "--add-data", "app.ico;.")
           }
-          pyinstaller --noconfirm --windowed --onedir --name "StreamServerConsole" @iconArg main.py
-          Copy-Item "mediamtx.exe" -Destination "dist\StreamServerConsole\mediamtx.exe" -Force
+          pyinstaller --noconfirm --windowed --onedir --name $pkgName --add-data "VERSION;." @iconArg main.py
+          Copy-Item "mediamtx.exe" -Destination "dist\$pkgName\mediamtx.exe" -Force
 
-      - name: Package ZIP
-        shell: pwsh
-        run: |
-          Compress-Archive -Path "dist\StreamServerConsole\*" -DestinationPath "StreamServerConsole-windows-x64.zip" -Force
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            $iscc = "C:\Program Files\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DAppVersion=$v" "installer.iss"
 
-      - name: Upload Artifact
+      - name: Upload Installer Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: StreamServerConsole-windows-x64
-          path: StreamServerConsole-windows-x64.zip
+          name: Czq-流媒体推流控制台-${{ steps.ver.outputs.version }}-Setup
+          path: installer_output\Setup_Czq-流媒体推流控制台_${{ steps.ver.outputs.version }}.exe

@@ -1,4 +1,4 @@
-# 4K 60fps 超低延迟流媒体控制台
+# Czq-流媒体推流控制台
 
 基于 Python GUI + JSON 配置文件驱动开源流媒体引擎（MediaMTX）的桌面控制台，支持 **RTMP / Enhanced RTMP、SRT、RTSP、WebRTC** 多协议转发，支持 **H.264 / H.265 (HEVC) / AV1** 视频编码与音频直通，最高支持 **4K 60fps**，目标延迟可控制在 **200ms 以内**，并支持多路流通道切换、局域网/公网/域名地址生成与 GitHub Actions 自动打包 Windows 可执行程序。
 

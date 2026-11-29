@@ -33,6 +33,26 @@ CONFIG_FILE = os.path.join(APP_DIR, "server_config.json")
 ENGINE_YAML = os.path.join(APP_DIR, "mediamtx.yml")
 ENGINE_BIN = os.path.join(APP_DIR, "mediamtx.exe" if os.name == "nt" else "mediamtx")
 ICON_FILE = os.path.join(APP_DIR, "app.ico")
+VERSION_FILE = os.path.join(APP_DIR, "VERSION")
+
+
+def get_app_version():
+    candidates = [VERSION_FILE]
+    if hasattr(sys, "_MEIPASS"):
+        candidates.append(os.path.join(sys._MEIPASS, "VERSION"))
+    for p in candidates:
+        if os.path.exists(p):
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    ver = f.read().strip()
+                    if ver:
+                        return ver
+            except Exception:
+                pass
+    return "v1.0.2"
+
+
+APP_VERSION = get_app_version()
 
 BG_ROOT = "#F5F7FB"
 BG_CARD = "#FFFFFF"
@@ -357,7 +377,7 @@ class LightCard(tk.Canvas):
 class WhiteCapsuleStreamGUI:
     def __init__(self, root):
         self.root = root
-        self.root.title("4K 60fps 超低延迟流媒体控制台")
+        self.root.title(f"Czq-流媒体推流控制台 {APP_VERSION}")
         self.root.geometry("980x900")
         self.root.minsize(920, 840)
         self.root.configure(bg=BG_ROOT)
@@ -481,11 +501,13 @@ paths:
         root_wrap = tk.Frame(self.root, bg=BG_ROOT)
         root_wrap.pack(fill="both", expand=True, padx=16, pady=14)
 
-        # 顶部标题与胶囊控制栏
         header = tk.Frame(root_wrap, bg=BG_ROOT)
         header.pack(fill="x", pady=(0, 12))
 
-        tk.Label(header, text="流媒体控制台", bg=BG_ROOT, fg=TEXT_PRIMARY, font=("Microsoft YaHei", 16, "bold")).pack(side="left")
+        tk.Label(
+            header, text=f"Czq-流媒体推流控制台 · {APP_VERSION}",
+            bg=BG_ROOT, fg=TEXT_PRIMARY, font=("Microsoft YaHei", 16, "bold")
+        ).pack(side="left")
 
         self.var_auto_start = tk.BooleanVar(value=self.config.get("auto_start_on_launch", True))
         auto_pill = tk.Canvas(header, width=196, height=36, bg=BG_ROOT, highlightthickness=0, bd=0)
@@ -501,7 +523,6 @@ paths:
             height=36, padx=16, font=("Microsoft YaHei", 9, "bold"), parent_bg=BG_ROOT
         ).pack(side="right")
 
-        # 第一行：主状态卡片 + 画质/延迟/公网设置卡片
         row1 = tk.Frame(root_wrap, bg=BG_ROOT)
         row1.pack(fill="x", pady=(0, 12))
 
@@ -603,7 +624,6 @@ paths:
             self.mode_pills[m_key] = btn
         self._refresh_mode_pills()
 
-        # 第二行：4 个协议卡片
         proto_grid = tk.Frame(root_wrap, bg=BG_ROOT)
         proto_grid.pack(fill="x", pady=(0, 12))
 
@@ -645,7 +665,6 @@ paths:
         self.ent_rtsp_port = self.port_widgets["RTSP"]
         self.ent_webrtc_port = self.port_widgets["WebRTC"]
 
-        # 第三行：多路流胶囊切换 + 推/拉流地址列表
         stream_card = LightCard(root_wrap, radius=20)
         stream_card.pack(fill="x", pady=(0, 12))
         stream_card.config(height=328)
@@ -706,7 +725,6 @@ paths:
                 height=32, padx=16, font=("Microsoft YaHei", 9, "bold"), parent_bg=BG_CARD
             ).pack(side="right")
 
-        # 第四行：运行日志卡片
         log_card = LightCard(root_wrap, radius=20)
         log_card.pack(fill="both", expand=True)
 
