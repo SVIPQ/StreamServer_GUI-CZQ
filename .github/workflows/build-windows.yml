@@ -1,0 +1,53 @@
+name: Build Windows EXE
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pillow pyinstaller
+
+      - name: Download latest MediaMTX Windows binary
+        shell: pwsh
+        run: |
+          $rel = Invoke-RestMethod "https://api.github.com/repos/bluenviron/mediamtx/releases/latest"
+          $asset = $rel.assets | Where-Object { $_.name -like "*windows_amd64.zip" } | Select-Object -First 1
+          Invoke-WebRequest $asset.browser_download_url -OutFile "mediamtx_win.zip"
+          Expand-Archive "mediamtx_win.zip" -DestinationPath "mtx_extract" -Force
+          Copy-Item "mtx_extract\mediamtx.exe" -Destination "." -Force
+
+      - name: Build EXE with PyInstaller
+        shell: pwsh
+        run: |
+          $iconArg = @()
+          if (Test-Path "app.ico") {
+            $iconArg = @("--icon", "app.ico", "--add-data", "app.ico;.")
+          }
+          pyinstaller --noconfirm --windowed --onedir --name "StreamServerConsole" @iconArg main.py
+          Copy-Item "mediamtx.exe" -Destination "dist\StreamServerConsole\mediamtx.exe" -Force
+
+      - name: Package ZIP
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "dist\StreamServerConsole\*" -DestinationPath "StreamServerConsole-windows-x64.zip" -Force
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: StreamServerConsole-windows-x64
+          path: StreamServerConsole-windows-x64.zip
