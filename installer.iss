@@ -53,8 +53,7 @@ Name: "{group}\Czq-流媒体推流控制台 {#AppVersion}"; Filename: "{app}\{#M
 Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"
 
 [Run]
-Filename: "{app}\{#MyAppExeBase}_{#AppVersion}.exe"; Description: "立即启动 {#MyAppName}"; Flags: nowait postskip runasoriginaluser; Check: WizardSilent = False
-
+Filename: "{app}\{#MyAppExeBase}_{#AppVersion}.exe"; Description: "立即启动 {#MyAppName}"; Flags: nowait runasoriginaluser
 [Code]
 function InitializeSetup(): Boolean;
 var
