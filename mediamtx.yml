@@ -1,0 +1,26 @@
+logLevel: info
+logDestinations: [stdout]
+
+writeQueueSize: 512
+udpMaxPayloadSize: 1472
+
+rtmp: yes
+rtmpAddress: :1935
+rtmpEncryption: "no"
+
+srt: yes
+srtAddress: :8890
+
+rtsp: yes
+rtspAddress: :8554
+rtspTransports: [udp, multicast, tcp]
+
+webrtc: yes
+webrtcAddress: :8889
+
+hls: no
+
+paths:
+  all_others:
+    source: publisher
+    overridePublisher: yes
