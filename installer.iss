@@ -56,11 +56,22 @@ Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"
 Filename: "{app}\{#MyAppExeBase}_{#AppVersion}.exe"; Description: "立即启动 {#MyAppName}"; Flags: nowait runasoriginaluser
 
 [Code]
+procedure KillRunningProcesses();
+var
+  ResultCode: Integer;
+begin
+  Exec('taskkill.exe', '/F /IM {#MyAppExeBase}*.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('taskkill.exe', '/F /IM mediamtx.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
 procedure RemovePreviousVersion();
 var
   UninstallPath: string;
   ResultCode: Integer;
   PfDir: string;
+  TargetAppDir: string;
+  FindRec: TFindRec;
+  CandidateDir: string;
 begin
   // 1. 若存在已注册的旧版本卸载程序，先执行静默卸载
   if RegQueryStringValue(
@@ -75,18 +86,26 @@ begin
       Exec(UninstallPath, '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   end;
 
-  // 2. 删除 Program Files 下其他旧版本目录，避免多版本残留
+  // 2. 删除 Program Files 下除当前目标目录外的旧版本目录
+  TargetAppDir := ExpandConstant('{app}');
   PfDir := ExpandConstant('{autopf}');
-  if DirExists(PfDir) then
+  if FindFirst(AddBackslash(PfDir) + '{#MyAppExeBase}_*', FindRec) then
   begin
-    Exec(
-      'cmd.exe',
-      '/C for /d %d in ("' + PfDir + '\{#MyAppExeBase}_*") do @if /I not "%~fd"=="' + ExpandConstant('{app}') + '" rmdir /s /q "%~fd"',
-      '',
-      SW_HIDE,
-      ewWaitUntilTerminated,
-      ResultCode
-    );
+    try
+      repeat
+        if (FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then
+        begin
+          if (FindRec.Name <> '.') and (FindRec.Name <> '..') then
+          begin
+            CandidateDir := AddBackslash(PfDir) + FindRec.Name;
+            if CompareText(CandidateDir, TargetAppDir) <> 0 then
+              DelTree(CandidateDir, True, True, True);
+          end;
+        end;
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
   end;
 
   // 3. 清理残留的旧版桌面与开始菜单快捷方式
@@ -95,13 +114,16 @@ begin
 end;
 
 function InitializeSetup(): Boolean;
-var
-  ResultCode: Integer;
 begin
-  // 安装前自动关闭可能正在运行的旧版控制台与 MediaMTX 引擎，避免文件被占用
-  Exec('taskkill.exe', '/F /IM {#MyAppExeBase}*.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec('taskkill.exe', '/F /IM mediamtx.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-
-  RemovePreviousVersion();
+  KillRunningProcesses();
   Result := True;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssInstall then
+  begin
+    KillRunningProcesses();
+    RemovePreviousVersion();
+  end;
 end;
