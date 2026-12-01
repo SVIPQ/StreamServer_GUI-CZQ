@@ -49,11 +49,13 @@ RunEntryExec=安装完成后立即启动 {#MyAppName}
 
 [Files]
 Source: "dist\{#MyAppExeBase}_{#AppVersion}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; 若打包目录下存在 app.ico，一并释放到安装目录作为备用图标源
+Source: "app.ico"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 
 [Icons]
-; 固定名称的唯一桌面与开始菜单快捷方式，覆盖旧版
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeBase}_{#AppVersion}.exe"; WorkingDir: "{app}"; IconFilename: "{app}\app.ico"
-Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeBase}_{#AppVersion}.exe"; WorkingDir: "{app}"; IconFilename: "{app}\app.ico"
+; 固定名称的唯一桌面与开始菜单快捷方式，覆盖旧版，直接读取 EXE 内置图标
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeBase}_{#AppVersion}.exe"; WorkingDir: "{app}"; IconFilename: "{app}\{#MyAppExeBase}_{#AppVersion}.exe"; IconIndex: 0
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeBase}_{#AppVersion}.exe"; WorkingDir: "{app}"; IconFilename: "{app}\{#MyAppExeBase}_{#AppVersion}.exe"; IconIndex: 0
 Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"
 
 [UninstallDelete]
@@ -164,3 +166,4 @@ begin
     end;
   end;
 end;
+```[cite: 15, 16]
