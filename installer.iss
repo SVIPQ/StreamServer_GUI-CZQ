@@ -11,8 +11,11 @@ AppId={{8E6B3A7A-6C4E-4C1E-9B2A-5F1A7D9C2E01}
 AppName={#MyAppName}
 AppVersion={#AppVersion}
 AppPublisher={#MyAppPublisher}
-DefaultDirName={autopf}\{#MyAppExeBase}_{#AppVersion}
+; 固定安装目录名，不带版本号后缀
+DefaultDirName={autopf}\{#MyAppExeBase}
 DefaultGroupName={#MyAppName}
+UsePreviousAppDir=no
+DisableDirPage=no
 DisableProgramGroupPage=yes
 OutputDir=installer_output
 OutputBaseFilename=Setup_{#MyAppExeBase}_{#AppVersion}
@@ -48,9 +51,20 @@ RunEntryExec=安装完成后立即启动 {#MyAppName}
 Source: "dist\{#MyAppExeBase}_{#AppVersion}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autodesktop}\Czq-流媒体推流控制台 {#AppVersion}"; Filename: "{app}\{#MyAppExeBase}_{#AppVersion}.exe"; WorkingDir: "{app}"
-Name: "{group}\Czq-流媒体推流控制台 {#AppVersion}"; Filename: "{app}\{#MyAppExeBase}_{#AppVersion}.exe"; WorkingDir: "{app}"
+; 固定名称的唯一桌面与开始菜单快捷方式，覆盖旧版
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeBase}_{#AppVersion}.exe"; WorkingDir: "{app}"; IconFilename: "{app}\app.ico"
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeBase}_{#AppVersion}.exe"; WorkingDir: "{app}"; IconFilename: "{app}\app.ico"
 Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"
+
+[UninstallDelete]
+Type: files; Name: "{app}\auto.key"
+Type: files; Name: "{app}\auto.crt"
+Type: files; Name: "{app}\*.key"
+Type: files; Name: "{app}\*.crt"
+Type: files; Name: "{app}\*.log"
+Type: files; Name: "{app}\mediamtx.yml"
+Type: files; Name: "{app}\server_config.json"
+Type: dirifempty; Name: "{app}"
 
 [Code]
 procedure KillRunningProcesses();
@@ -83,10 +97,10 @@ begin
       Exec(UninstallPath, '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   end;
 
-  // 2. 删除 Program Files 下除当前目标目录外的旧版本目录
+  // 2. 删除 Program Files 下所有历史版本目录（含带版本号旧目录及旧版同名目录），实现干净覆盖
   TargetAppDir := ExpandConstant('{app}');
   PfDir := ExpandConstant('{autopf}');
-  if FindFirst(AddBackslash(PfDir) + '{#MyAppExeBase}_*', FindRec) then
+  if FindFirst(AddBackslash(PfDir) + '{#MyAppExeBase}*', FindRec) then
   begin
     try
       repeat
@@ -95,8 +109,7 @@ begin
           if (FindRec.Name <> '.') and (FindRec.Name <> '..') then
           begin
             CandidateDir := AddBackslash(PfDir) + FindRec.Name;
-            if CompareText(CandidateDir, TargetAppDir) <> 0 then
-              DelTree(CandidateDir, True, True, True);
+            DelTree(CandidateDir, True, True, True);
           end;
         end;
       until not FindNext(FindRec);
@@ -105,9 +118,13 @@ begin
     end;
   end;
 
-  // 3. 清理残留的旧版桌面与开始菜单快捷方式
+  if DirExists(TargetAppDir) then
+    DelTree(TargetAppDir, True, True, True);
+
+  // 3. 清理残留的旧版桌面与开始菜单快捷方式（含公共桌面与当前用户桌面）
   DeleteFile(ExpandConstant('{autodesktop}\{#MyAppName}*.lnk'));
-  DelTree(ExpandConstant('{group}\{#MyAppName}*'), True, True, True);
+  DeleteFile(ExpandConstant('{userdesktop}\{#MyAppName}*.lnk'));
+  DelTree(ExpandConstant('{group}'), True, True, True);
 end;
 
 function InitializeSetup(): Boolean;
@@ -122,5 +139,28 @@ begin
   begin
     KillRunningProcesses();
     RemovePreviousVersion();
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  AppDir: string;
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    KillRunningProcesses();
+  end
+  else if CurUninstallStep = usPostUninstall then
+  begin
+    AppDir := ExpandConstant('{app}');
+    if DirExists(AppDir) then
+    begin
+      DeleteFile(AddBackslash(AppDir) + 'auto.key');
+      DeleteFile(AddBackslash(AppDir) + 'auto.crt');
+      DeleteFile(AddBackslash(AppDir) + 'mediamtx.yml');
+      DeleteFile(AddBackslash(AppDir) + 'server_config.json');
+      // 如需在卸载时连同安装目录中其余残留文件一并彻底删除，可取消下方注释：
+      // DelTree(AppDir, True, True, True);
+    end;
   end;
 end;

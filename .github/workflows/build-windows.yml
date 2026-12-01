@@ -17,11 +17,14 @@ jobs:
         shell: pwsh
         run: |
           if (Test-Path "VERSION") {
-            $v = (Get-Content "VERSION" -Raw).Trim()
+            $raw = [System.IO.File]::ReadAllText("VERSION", [System.Text.Encoding]::UTF8)
+            $v = $raw.Trim([char]0xFEFF, " ", "`r", "`n", "`t")
           } else {
             $v = "v2.0.0.2"
           }
-          if ([string]::IsNullOrWhiteSpace($v)) { $v = "v2.0.0.2" }
+          if ([string]::IsNullOrWhiteSpace($v)) {
+            $v = "v2.0.0.2"
+          }
           "version=$v" >> $env:GITHUB_OUTPUT
 
       - name: Set up Python
@@ -42,11 +45,18 @@ jobs:
       - name: Download latest MediaMTX Windows binary
         shell: pwsh
         run: |
-          $rel = Invoke-RestMethod "https://api.github.com/repos/bluenviron/mediamtx/releases/latest"
+          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/bluenviron/mediamtx/releases/latest" -Headers @{ "User-Agent" = "GitHub-Actions" }
           $asset = $rel.assets | Where-Object { $_.name -like "*windows_amd64.zip" } | Select-Object -First 1
-          Invoke-WebRequest $asset.browser_download_url -OutFile "mediamtx_win.zip"
-          Expand-Archive "mediamtx_win.zip" -DestinationPath "mtx_extract" -Force
-          Copy-Item "mtx_extract\mediamtx.exe" -Destination "." -Force
+          if (-not $asset) {
+            throw "未找到匹配的 MediaMTX windows_amd64.zip 发布包"
+          }
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "mediamtx_win.zip"
+          Expand-Archive -Path "mediamtx_win.zip" -DestinationPath "mtx_extract" -Force
+          $mtxExe = Get-ChildItem -Path "mtx_extract" -Filter "mediamtx.exe" -Recurse | Select-Object -First 1
+          if (-not $mtxExe) {
+            throw "解压后未找到 mediamtx.exe"
+          }
+          Copy-Item -Path $mtxExe.FullName -Destination "mediamtx.exe" -Force
 
       - name: Build EXE and Installer
         shell: pwsh
@@ -54,18 +64,42 @@ jobs:
           $v = "${{ steps.ver.outputs.version }}"
           $baseName = "Czq-流媒体推流控制台"
           $pkgName = "${baseName}_$v"
+
+          if (Test-Path "installer_output") {
+            Remove-Item -Path "installer_output" -Recurse -Force
+          }
+
           $iconArg = @()
           if (Test-Path "app.ico") {
             $iconArg = @("--icon", "app.ico", "--add-data", "app.ico;.")
           }
-          pyinstaller --noconfirm --windowed --onedir --name $pkgName --add-data "VERSION;." --hidden-import pystray._win32 --hidden-import PIL._tkinter_finder @iconArg main.py
-          Copy-Item "mediamtx.exe" -Destination "dist\$pkgName\mediamtx.exe" -Force
+
+          pyinstaller --noconfirm --clean --windowed --onedir `
+            --name $pkgName `
+            --add-data "VERSION;." `
+            --hidden-import pystray._win32 `
+            --hidden-import PIL._tkinter_finder `
+            @iconArg `
+            main.py
+
+          Copy-Item -Path "mediamtx.exe" -Destination "dist\$pkgName\mediamtx.exe" -Force
+
+          if (Test-Path "server_config.json") {
+            Copy-Item -Path "server_config.json" -Destination "dist\$pkgName\server_config.json" -Force
+          }
 
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) {
             $iscc = "C:\Program Files\Inno Setup 6\ISCC.exe"
           }
+          if (-not (Test-Path $iscc)) {
+            throw "未找到 Inno Setup 6 编译器 ISCC.exe"
+          }
+
           & $iscc "/DAppVersion=$v" "installer.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC 编译失败，退出码: $LASTEXITCODE"
+          }
 
       - name: Upload Installer Artifact
         uses: actions/upload-artifact@v4
