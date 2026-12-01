@@ -186,3 +186,5 @@ server_config.json
 .build/Release.build.xml
 /.idea
 /.idea
+main backup.py
+main backup2.py
