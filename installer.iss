@@ -166,4 +166,3 @@ begin
     end;
   end;
 end;
-```[cite: 15, 16]
