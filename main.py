@@ -119,19 +119,30 @@ else:
 
 
 def _resolve_writable_data_dir() -> str:
-    """获取可写的配置/运行数据目录：优先使用程序目录；若因安装在 Program Files 无写入权限则自动回退到 %LOCALAPPDATA%"""
-    os.makedirs(APP_DIR, exist_ok=True)
-    probe = os.path.join(APP_DIR, ".write_probe.tmp")
+    """获取配置/运行数据目录：固定优先使用 %LOCALAPPDATA%/Czq-流媒体推流控制台（并自动迁移旧版同级配置），
+    确保覆盖安装升级程序时保留原配置文件与历史参数，重新打开软件直接读取。"""
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    persistent_dir = os.path.join(base, "Czq-流媒体推流控制台")
+    os.makedirs(persistent_dir, exist_ok=True)
+
+    persistent_cfg = os.path.join(persistent_dir, "server_config.json")
+    legacy_cfg = os.path.join(APP_DIR, "server_config.json")
+    if not os.path.exists(persistent_cfg) and os.path.exists(legacy_cfg):
+        try:
+            with open(legacy_cfg, "rb") as src_f, open(persistent_cfg, "wb") as dst_f:
+                dst_f.write(src_f.read())
+        except OSError:
+            pass
+
+    probe = os.path.join(persistent_dir, ".write_probe.tmp")
     try:
         with open(probe, "w", encoding="utf-8") as f:
             f.write("ok")
         os.remove(probe)
-        return APP_DIR
+        return persistent_dir
     except OSError:
-        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-        fallback = os.path.join(base, "Czq-流媒体推流控制台")
-        os.makedirs(fallback, exist_ok=True)
-        return fallback
+        os.makedirs(APP_DIR, exist_ok=True)
+        return APP_DIR
 
 
 DATA_DIR = _resolve_writable_data_dir()
