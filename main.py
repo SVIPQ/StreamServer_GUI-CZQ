@@ -32,32 +32,85 @@ try:
 except ImportError:
     HAS_PYSTRAY = False
 
-# Windows 高 DPI 兼容：当前界面大量使用固定像素 Canvas/自绘控件，
-# 因此采用 DPI Unaware 虚拟化，让 Windows 统一缩放整个窗口，避免控件尺寸
-# 与字体尺寸分别缩放而造成错位、挤压和裁切。代价是高缩放比例下文字可能略有
-# 位图缩放感；这是在不重写整套控件布局的前提下更稳定的兼容方案。
+# Windows 高 DPI 原生清晰渲染：启用 Per-Monitor DPI Aware v2，配合界面全局缩放系数，
+# 避免 DPI Unaware 位图拉伸导致 4K 屏幕 175% / 200% 缩放下文字发虚。
 DPI_COMPATIBILITY_MODE = "not-applicable"
 if os.name == "nt":
     DPI_COMPATIBILITY_MODE = "windows-managed"
     try:
-        # Windows 10/11：优先设置进程级 DPI Unaware Context，必须在创建 Tk 窗口前执行。
         set_dpi_context = ctypes.windll.user32.SetProcessDpiAwarenessContext
         set_dpi_context.argtypes = [ctypes.c_void_p]
         set_dpi_context.restype = ctypes.c_bool
-        if set_dpi_context(ctypes.c_void_p(-1)):  # DPI_AWARENESS_CONTEXT_UNAWARE
-            DPI_COMPATIBILITY_MODE = "dpi-unaware-context"
+        if set_dpi_context(ctypes.c_void_p(-4)):  # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+            DPI_COMPATIBILITY_MODE = "per-monitor-v2"
         else:
-            raise OSError("SetProcessDpiAwarenessContext was rejected")
+            raise OSError("SetProcessDpiAwarenessContext per-monitor-v2 rejected")
     except Exception:
         try:
-            # Windows 8.1+ 兼容回退；0 = PROCESS_DPI_UNAWARE。
-            result = ctypes.windll.shcore.SetProcessDpiAwareness(0)
+            result = ctypes.windll.shcore.SetProcessDpiAwareness(2)  # PROCESS_PER_MONITOR_DPI_AWARE
             if result == 0:
-                DPI_COMPATIBILITY_MODE = "dpi-unaware"
+                DPI_COMPATIBILITY_MODE = "per-monitor"
         except Exception:
-            # 可能由 EXE manifest 或宿主进程预先指定了 DPI 模式；不强行切换，
-            # 避免在窗口创建后更改 awareness 造成坐标体系不一致。
-            DPI_COMPATIBILITY_MODE = "manifest-or-system-managed"
+            try:
+                if ctypes.windll.user32.SetProcessDPIAware():
+                    DPI_COMPATIBILITY_MODE = "system-aware"
+            except Exception:
+                DPI_COMPATIBILITY_MODE = "manifest-or-system-managed"
+
+UI_SCALE = 1.0
+
+
+def detect_ui_scale(root: tk.Tk) -> float:
+    """检测当前屏幕 DPI 缩放倍率（100%->1.0, 175%->1.75, 200%->2.0）。"""
+    scale = 1.0
+    if os.name == "nt":
+        try:
+            get_dpi_win = ctypes.windll.user32.GetDpiForWindow
+            get_dpi_win.argtypes = [ctypes.c_void_p]
+            get_dpi_win.restype = ctypes.c_uint
+            dpi = get_dpi_win(root.winfo_id())
+            if dpi and dpi > 0:
+                scale = float(dpi) / 96.0
+        except Exception:
+            try:
+                get_dpi_sys = ctypes.windll.user32.GetDpiForSystem
+                get_dpi_sys.restype = ctypes.c_uint
+                dpi = get_dpi_sys()
+                if dpi and dpi > 0:
+                    scale = float(dpi) / 96.0
+            except Exception:
+                try:
+                    scale = float(root.winfo_fpixels("1i")) / 96.0
+                except Exception:
+                    scale = 1.0
+    else:
+        try:
+            scale = float(root.winfo_fpixels("1i")) / 96.0
+        except Exception:
+            scale = 1.0
+    return max(1.0, min(3.0, round(scale, 4)))
+
+
+def sp(val: float) -> int:
+    """将 96 DPI 基准像素按当前屏幕缩放倍率转换为物理像素。"""
+    if val == 0:
+        return 0
+    sign = -1 if val < 0 else 1
+    return sign * max(1, int(round(abs(val) * UI_SCALE)))
+
+
+def sf(font_tuple):
+    """按当前 DPI 缩放倍率同步调整字体点号。"""
+    if not isinstance(font_tuple, tuple) or len(font_tuple) < 2:
+        return font_tuple
+    family = font_tuple[0]
+    base_size = font_tuple[1]
+    rest = font_tuple[2:]
+    if isinstance(base_size, (int, float)) and base_size > 0:
+        scaled_size = max(8, int(round(base_size * UI_SCALE)))
+        return (family, scaled_size, *rest)
+    return font_tuple
+
 
 if getattr(sys, "frozen", False):
     APP_DIR = os.path.dirname(sys.executable)
@@ -110,13 +163,18 @@ def get_app_version():
 
 APP_VERSION = get_app_version()
 
-BG_ROOT = "#F5F7FB"
+# FlClash 风格柔和分层浅色胶囊配色（高圆角、低噪点边框、清晰语义色）
+BG_ROOT = "#F3F6FA"
 BG_CARD = "#FFFFFF"
-BORDER_CARD = "#DCE3EC"
-BG_PILL = "#EEF2F7"
+BG_SUBCARD = "#F8FAFC"
+BORDER_CARD = "#E2E8F0"
+BORDER_SUBTLE = "#EDF2F7"
+BG_PILL = "#F1F5F9"
 BG_PILL_HOVER = "#E2E8F0"
 ACCENT_BLUE = "#2563EB"
 ACCENT_BLUE_HOVER = "#1D4ED8"
+ACCENT_SOFT_BG = "#EFF6FF"
+ACCENT_SOFT_BORDER = "#BFDBFE"
 PUSH_PILL_BG = "#DBEAFE"
 PUSH_DOT = "#1D4ED8"
 PULL_PILL_BG = "#FFEDD5"
@@ -127,6 +185,7 @@ RED_BG = "#FEE2E2"
 RED_FG = "#B91C1C"
 TEXT_PRIMARY = "#0F172A"
 TEXT_MUTED = "#475569"
+TEXT_HINT = "#64748B"
 
 DEFAULT_CONFIG = {
     "server_name": "Czq-流媒体推流控制台",
@@ -218,8 +277,6 @@ def extract_ready_stream_paths(payload):
     for item in items:
         if not isinstance(item, dict):
             continue
-        # MediaMTX 不同版本字段略有差异。ready 是长期兼容字段，
-        # online 是新版字段；任一明确为 True 都视为该路径当前有可用源。
         is_online = (item.get("online") is True) or (item.get("ready") is True)
         if not is_online:
             continue
@@ -230,11 +287,7 @@ def extract_ready_stream_paths(payload):
 
 
 def stream_path_is_online(configured_path, online_paths):
-    """匹配通道本身及其后追加的拉流密钥路径段。
-
-    例如界面通道 live/stream1，MediaMTX 实际报告 live/stream1/11，
-    这仍然属于 stream1 通道，不能因为路径不完全相等而漏报。
-    """
+    """匹配通道本身及其后追加的拉流密钥路径段。"""
     base = normalize_live_path(configured_path).rstrip("/")
     for online in online_paths or ():
         candidate = normalize_live_path(str(online)).rstrip("/")
@@ -324,8 +377,6 @@ def terminate_orphan_media_processes():
 
 def make_aa_round_image(width, height, radius, fill_hex, parent_bg_hex, border_hex=None, border_width=1):
     """生成真正透明背景的抗锯齿圆角图，避免矩形底色盖住下层动画。"""
-    # parent_bg_hex 保留在参数中以兼容现有调用；圆角外部现在必须透明，
-    # 由 Canvas 自身背景或下层动画负责显示，不能再预先填成卡片底色。
     _ = parent_bg_hex
     scale = 4
     w, h = max(6, int(width)), max(6, int(height))
@@ -336,8 +387,6 @@ def make_aa_round_image(width, height, radius, fill_hex, parent_bg_hex, border_h
     max_r = max(1.0, min((x1 - x0) / 2.0, (y1 - y0) / 2.0))
     sr = max(1.0, min(float(radius) * scale, max_r))
 
-    # 在高分辨率画布上只绘制 Alpha 蒙版，再单独缩小蒙版。
-    # 这样不会把 parent_bg 混进边缘像素，也不会产生白色/底色方角。
     outer_mask_large = Image.new("L", (sw, sh), 0)
     ImageDraw.Draw(outer_mask_large).rounded_rectangle(
         [x0, y0, x1, y1], radius=sr, fill=255
@@ -355,7 +404,6 @@ def make_aa_round_image(width, height, radius, fill_hex, parent_bg_hex, border_h
             fill=255,
         )
 
-        # 外轮廓与内填充分别缩小，形成平滑的边框环。
         border_mask_large = ImageChops.subtract(outer_mask_large, inner_mask_large)
         inner_alpha = inner_mask_large.resize((w, h), Image.Resampling.LANCZOS)
         border_alpha = border_mask_large.resize((w, h), Image.Resampling.LANCZOS)
@@ -376,22 +424,23 @@ def make_aa_round_image(width, height, radius, fill_hex, parent_bg_hex, border_h
 
 
 def draw_shape(canvas, w, h, radius, fill, parent_bg, outline="", width=1, tag="bg"):
-    """统一绘制顺滑无毛刺的圆角矩形或胶囊"""
+    """统一绘制顺滑无毛刺的圆角矩形或胶囊（自动按 DPI 缩放描边宽度）"""
     w = max(4, int(w))
     h = max(4, int(h))
     canvas.delete(tag)
     r = min(int(radius), w // 2, h // 2)
+    scaled_w = max(1, int(round(width * UI_SCALE))) if outline else 0
     if HAS_PIL:
         if not hasattr(canvas, "_img_cache"):
             canvas._img_cache = {}
         if len(canvas._img_cache) > 240:
             canvas._img_cache.clear()
-        key = ("aa_v4", w + 4, h + 4, r, fill, parent_bg, outline or "", width if outline else 0)
+        key = ("aa_v5", w + 4, h + 4, r, fill, parent_bg, outline or "", scaled_w)
         if key not in canvas._img_cache:
             canvas._img_cache[key] = make_aa_round_image(
                 w + 4, h + 4, r, fill, parent_bg,
                 border_hex=outline if outline else None,
-                border_width=width if outline else 0,
+                border_width=scaled_w,
             )
         canvas.create_image(-2, -2, image=canvas._img_cache[key], anchor="nw", tags=tag)
     else:
@@ -405,7 +454,7 @@ def draw_shape(canvas, w, h, radius, fill, parent_bg, outline="", width=1, tag="
 
 
 class PillButton(tk.Canvas):
-    """干净顺滑的现代胶囊按钮：高圆角 + 柔和悬停/按压反馈"""
+    """FlClash 风格现代胶囊按钮：平滑圆角 + 高 DPI 自适应尺寸与字号"""
 
     def __init__(
         self,
@@ -428,9 +477,9 @@ class PillButton(tk.Canvas):
         self.fg_color = fg_color
         self.border_color = border_color
         self.parent_bg = parent_bg
-        self.height_px = int(height)
-        self.padx = int(padx)
-        self.font = font
+        self.height_px = sp(height)
+        self.padx = sp(padx)
+        self.font = sf(font)
         self._hover = False
         self._pressed = False
         self._anim_id = None
@@ -438,7 +487,7 @@ class PillButton(tk.Canvas):
 
         super().__init__(
             parent,
-            width=84,
+            width=sp(84),
             height=self.height_px,
             bg=parent_bg,
             highlightthickness=0,
@@ -457,8 +506,8 @@ class PillButton(tk.Canvas):
         tmp_id = self.create_text(0, 0, text=self.text, font=self.font)
         bbox = self.bbox(tmp_id)
         self.delete(tmp_id)
-        text_w = (bbox[2] - bbox[0]) if bbox else len(self.text) * 10
-        self.inner_w = int(max(text_w + self.padx * 2, self.height_px + 10))
+        text_w = (bbox[2] - bbox[0]) if bbox else len(self.text) * sp(10)
+        self.inner_w = int(max(text_w + self.padx * 2, self.height_px + sp(10)))
         self.inner_h = int(self.height_px)
         self.config(width=self.inner_w, height=self.inner_h)
 
@@ -493,23 +542,25 @@ class PillButton(tk.Canvas):
         self.create_rectangle(0, 0, self.inner_w, self.inner_h, fill=self.parent_bg, outline="", tags="base")
 
         fill = self.hover_color if self._hover else self.bg_color
-        w = max(16, min(self.inner_w, int(round(self.inner_w * self._scale))))
-        h = max(16, min(self.inner_h, int(round(self.inner_h * self._scale))))
+        min_dim = sp(16)
+        w = max(min_dim, min(self.inner_w, int(round(self.inner_w * self._scale))))
+        h = max(min_dim, min(self.inner_h, int(round(self.inner_h * self._scale))))
         x0 = (self.inner_w - w) // 2
         y0 = (self.inner_h - h) // 2
         radius = h // 2
+        bw = max(1, int(round(UI_SCALE))) if self.border_color else 0
 
         if HAS_PIL:
             if not hasattr(self, "_pill_cache"):
                 self._pill_cache = {}
             if len(self._pill_cache) > 160:
                 self._pill_cache.clear()
-            key = ("pill_v4", w + 4, h + 4, radius, fill, self.parent_bg, self.border_color or "")
+            key = ("pill_v5", w + 4, h + 4, radius, fill, self.parent_bg, self.border_color or "", bw)
             if key not in self._pill_cache:
                 self._pill_cache[key] = make_aa_round_image(
                     w + 4, h + 4, radius, fill, self.parent_bg,
                     border_hex=self.border_color if self.border_color else None,
-                    border_width=1 if self.border_color else 0,
+                    border_width=bw,
                 )
             self.create_image(x0 - 2, y0 - 2, image=self._pill_cache[key], anchor="nw", tags="pill")
         else:
@@ -554,12 +605,12 @@ class PillSelect(tk.Canvas):
     """胶囊式循环选择器"""
 
     def __init__(self, parent, values, current_value, on_change=None, width=156, height=30, parent_bg=BG_CARD):
-        super().__init__(parent, width=width, height=height, bg=parent_bg, highlightthickness=0, bd=0, cursor="hand2")
+        self.width_px = sp(width)
+        self.height_px = sp(height)
+        super().__init__(parent, width=self.width_px, height=self.height_px, bg=parent_bg, highlightthickness=0, bd=0, cursor="hand2")
         self.values = list(values)
         self.current = current_value if current_value in self.values else (self.values[0] if self.values else "")
         self.on_change = on_change
-        self.width_px = int(width)
-        self.height_px = int(height)
         self.parent_bg = parent_bg
         self._hover = False
         self._scale = 1.0
@@ -612,33 +663,34 @@ class PillSelect(tk.Canvas):
         self.delete("all")
         self.create_rectangle(0, 0, self.width_px, self.height_px, fill=self.parent_bg, outline="", tags="base")
         bg = BG_PILL_HOVER if self._hover else BG_PILL
-        w = max(24, min(self.width_px, int(round(self.width_px * self._scale))))
-        h = max(16, min(self.height_px, int(round(self.height_px * self._scale))))
+        w = max(sp(24), min(self.width_px, int(round(self.width_px * self._scale))))
+        h = max(sp(16), min(self.height_px, int(round(self.height_px * self._scale))))
         x0 = (self.width_px - w) // 2
         y0 = (self.height_px - h) // 2
         r = h // 2
+        bw = max(1, int(round(UI_SCALE)))
 
         if HAS_PIL:
             if not hasattr(self, "_sel_cache"):
                 self._sel_cache = {}
-            skey = ("sel_v4", w + 4, h + 4, r, bg, self.parent_bg, BORDER_CARD)
+            skey = ("sel_v5", w + 4, h + 4, r, bg, self.parent_bg, BORDER_CARD, bw)
             if skey not in self._sel_cache:
                 self._sel_cache[skey] = make_aa_round_image(
-                    w + 4, h + 4, r, bg, self.parent_bg, border_hex=BORDER_CARD, border_width=1
+                    w + 4, h + 4, r, bg, self.parent_bg, border_hex=BORDER_CARD, border_width=bw
                 )
             self.create_image(x0 - 2, y0 - 2, image=self._sel_cache[skey], anchor="nw", tags="bg")
         else:
             draw_shape(self, w, h, r, fill=bg, parent_bg=self.parent_bg, outline=BORDER_CARD, width=1, tag="bg")
 
         self.create_text(
-            x0 + 13, self.height_px / 2.0,
+            x0 + sp(13), self.height_px / 2.0,
             text=str(self.current), anchor="w", fill=TEXT_PRIMARY,
-            font=("Microsoft YaHei", 9, "bold"), tags="txt"
+            font=sf(("Microsoft YaHei", 9, "bold")), tags="txt"
         )
         self.create_text(
-            x0 + w - 11, self.height_px / 2.0,
+            x0 + w - sp(11), self.height_px / 2.0,
             text="⟳", anchor="e", fill=ACCENT_BLUE,
-            font=("Microsoft YaHei", 10, "bold"), tags="txt"
+            font=sf(("Microsoft YaHei", 10, "bold")), tags="txt"
         )
 
 
@@ -646,11 +698,11 @@ class PillToggle(tk.Canvas):
     """顺滑无毛刺的胶囊开关"""
 
     def __init__(self, parent, variable: tk.BooleanVar, command=None, width=48, height=24, parent_bg=BG_CARD):
-        super().__init__(parent, width=width, height=height, bg=parent_bg, highlightthickness=0, bd=0, cursor="hand2")
+        self.w = sp(width)
+        self.h = sp(height)
+        super().__init__(parent, width=self.w, height=self.h, bg=parent_bg, highlightthickness=0, bd=0, cursor="hand2")
         self.var = variable
         self.command = command
-        self.w = int(width)
-        self.h = int(height)
         self.parent_bg = parent_bg
         self._pos = 1.0 if self.var.get() else 0.0
         self._knob_scale = 1.0
@@ -701,21 +753,21 @@ class PillToggle(tk.Canvas):
         self.delete("all")
         self.create_rectangle(0, 0, self.w, self.h, fill=self.parent_bg, outline="", tags="base")
 
-        track = blend_hex("#E2E8F0", ACCENT_BLUE, self._pos)
+        track = blend_hex("#DCE3EC", ACCENT_BLUE, self._pos)
         border_col = blend_hex("#CBD5E1", ACCENT_BLUE_HOVER, self._pos)
         draw_shape(
             self, self.w, self.h, self.h // 2,
             fill=track, parent_bg=self.parent_bg, outline=border_col, width=1, tag="bg"
         )
 
-        pad = 2
-        base_d = max(10, self.h - pad * 2)
+        pad = max(2, sp(2))
+        base_d = max(sp(10), self.h - pad * 2)
         x_center_min = pad + base_d / 2.0
         x_center_max = self.w - pad - base_d / 2.0
         cx = x_center_min + (x_center_max - x_center_min) * self._pos
         cy = self.h / 2.0
 
-        d = max(10, min(self.h - 4, int(round(base_d * self._knob_scale))))
+        d = max(sp(10), min(self.h - pad * 2, int(round(base_d * self._knob_scale))))
         r = d // 2
         x0 = int(round(cx - r))
         y0 = int(round(cy - r))
@@ -725,7 +777,7 @@ class PillToggle(tk.Canvas):
                 self._knob_cache = {}
             if len(self._knob_cache) > 100:
                 self._knob_cache.clear()
-            kkey = ("knob_v4", d + 4, r, track)
+            kkey = ("knob_v5", d + 4, r, track)
             if kkey not in self._knob_cache:
                 self._knob_cache[kkey] = make_aa_round_image(d + 4, d + 4, r, "#FFFFFF", track)
             self.create_image(x0 - 2, y0 - 2, image=self._knob_cache[kkey], anchor="nw", tags="knob")
@@ -737,9 +789,9 @@ class PillEntry(tk.Canvas):
     """圆润胶囊输入框"""
 
     def __init__(self, parent, width=120, height=30, readonly=False, bg_pill=BG_PILL, parent_bg=BG_CARD, font=("Consolas", 9)):
-        super().__init__(parent, width=width, height=height, bg=parent_bg, highlightthickness=0, bd=0)
-        self.width_px = int(width)
-        self.height_px = int(height)
+        self.width_px = sp(width)
+        self.height_px = sp(height)
+        super().__init__(parent, width=self.width_px, height=self.height_px, bg=parent_bg, highlightthickness=0, bd=0)
         self.bg_pill = bg_pill
         self.parent_bg = parent_bg
         self.readonly = readonly
@@ -750,28 +802,28 @@ class PillEntry(tk.Canvas):
             self,
             bg=bg_pill,
             fg=TEXT_PRIMARY,
-            insertbackground=TEXT_PRIMARY,
+            insertbackground=ACCENT_BLUE,
             readonlybackground=bg_pill,
             relief="flat",
             bd=0,
-            font=font,
+            font=sf(font),
         )
         if readonly:
             self.entry.config(state="readonly")
 
         self.bind("<Configure>", self._on_resize)
-        self._draw_bg(width)
+        self._draw_bg(self.width_px)
 
     def _draw_bg(self, w):
-        w = max(24, int(w))
+        w = max(sp(24), int(w))
         h = self.height_px
         draw_shape(self, w, h, h // 2, fill=self.bg_pill, parent_bg=self.parent_bg, outline=BORDER_CARD, width=1, tag="bg")
         self.delete("win")
-        pad_x = min(14, max(10, h // 2))
-        self.create_window(pad_x, h // 2, window=self.entry, anchor="w", width=max(w - pad_x * 2, 16), tags="win")
+        pad_x = min(sp(14), max(sp(10), h // 2))
+        self.create_window(pad_x, h // 2, window=self.entry, anchor="w", width=max(w - pad_x * 2, sp(16)), tags="win")
 
     def _on_resize(self, event):
-        w = max(24, event.width)
+        w = max(sp(24), event.width)
         if w == self._last_w:
             return
         self._last_w = w
@@ -792,32 +844,32 @@ class PillEntry(tk.Canvas):
 
 
 class LightCard(tk.Canvas):
-    """浅色圆角卡片容器"""
+    """FlClash 风格连续圆角卡片容器"""
 
-    def __init__(self, parent, radius=20, bg_card=BG_CARD, border=BORDER_CARD, parent_bg=BG_ROOT, pad_x=14, pad_y=14):
+    def __init__(self, parent, radius=22, bg_card=BG_CARD, border=BORDER_CARD, parent_bg=BG_ROOT, pad_x=15, pad_y=14):
         super().__init__(parent, bg=parent_bg, highlightthickness=0, bd=0)
-        self.radius = radius
+        self.radius = sp(radius)
         self.bg_card = bg_card
         self.border = border
         self.parent_bg = parent_bg
-        self.pad_x = pad_x
-        self.pad_y = pad_y
+        self.pad_x = sp(pad_x)
+        self.pad_y = sp(pad_y)
         self._last_size = None
         self._debounce_id = None
 
         self.inner = tk.Frame(self, bg=bg_card)
-        self.win_id = self.create_window(pad_x, pad_y, window=self.inner, anchor="nw")
+        self.win_id = self.create_window(self.pad_x, self.pad_y, window=self.inner, anchor="nw")
         self.bind("<Configure>", self._on_resize)
 
     def _render_card(self, w, h):
-        w = max(30, int(w))
-        h = max(24, int(h))
+        w = max(sp(30), int(w))
+        h = max(sp(24), int(h))
         draw_shape(self, w, h, self.radius, fill=self.bg_card, parent_bg=self.parent_bg, outline=self.border, width=1, tag="card")
         self.tag_lower("card")
         self.itemconfigure(
             self.win_id,
-            width=max(w - self.pad_x * 2, 10),
-            height=max(h - self.pad_y * 2, 10),
+            width=max(w - self.pad_x * 2, sp(10)),
+            height=max(h - self.pad_y * 2, sp(10)),
         )
 
     def _on_resize(self, event):
@@ -845,26 +897,27 @@ class StreamNameDialog(tk.Toplevel):
             except Exception:
                 pass
 
-        w, h = 480, 214
-        px = parent.winfo_rootx() + max(20, (parent.winfo_width() - w) // 2)
-        py = parent.winfo_rooty() + max(20, (parent.winfo_height() - h) // 2)
+        w, h = sp(480), sp(214)
+        px = parent.winfo_rootx() + max(sp(20), (parent.winfo_width() - w) // 2)
+        py = parent.winfo_rooty() + max(sp(20), (parent.winfo_height() - h) // 2)
         self.geometry(f"{w}x{h}+{px}+{py}")
-        self.minsize(460, 204)
+        self.minsize(sp(460), sp(204))
 
-        card = LightCard(self, radius=20, bg_card=BG_CARD, border=BORDER_CARD, parent_bg=BG_ROOT, pad_x=16, pad_y=16)
-        card.pack(fill="both", expand=True, padx=12, pady=12)
+        card = LightCard(self, radius=22, bg_card=BG_CARD, border=BORDER_CARD, parent_bg=BG_ROOT, pad_x=16, pad_y=16)
+        card.pack(fill="both", expand=True, padx=sp(12), pady=sp(12))
 
         inner = card.inner
-        tk.Label(inner, text=title, bg=BG_CARD, fg=TEXT_PRIMARY, font=("Microsoft YaHei", 11, "bold")).pack(anchor="w")
-        tk.Label(inner, text="请输入 live/ 后面的通道名称（例如 cam4）：", bg=BG_CARD, fg=TEXT_MUTED, font=("Microsoft YaHei", 9)).pack(anchor="w", pady=(4, 10))
+        tk.Label(inner, text=title, bg=BG_CARD, fg=TEXT_PRIMARY, font=sf(("Microsoft YaHei", 11, "bold"))).pack(anchor="w")
+        tk.Label(inner, text="请输入 live/ 后面的通道名称（例如 cam4）：", bg=BG_CARD, fg=TEXT_MUTED, font=sf(("Microsoft YaHei", 9))).pack(anchor="w", pady=(sp(4), sp(10)))
 
         input_row = tk.Frame(inner, bg=BG_CARD)
         input_row.pack(fill="x")
 
-        prefix_pill = tk.Canvas(input_row, width=68, height=34, bg=BG_CARD, highlightthickness=0, bd=0)
-        prefix_pill.pack(side="left", padx=(0, 8))
-        draw_shape(prefix_pill, 68, 34, 17, fill=BG_PILL, parent_bg=BG_CARD, outline=BORDER_CARD, width=1, tag="bg")
-        prefix_pill.create_text(34, 17, text="live/", fill=ACCENT_BLUE, font=("Consolas", 10, "bold"))
+        pw, ph = sp(68), sp(34)
+        prefix_pill = tk.Canvas(input_row, width=pw, height=ph, bg=BG_CARD, highlightthickness=0, bd=0)
+        prefix_pill.pack(side="left", padx=(0, sp(8)))
+        draw_shape(prefix_pill, pw, ph, ph // 2, fill=ACCENT_SOFT_BG, parent_bg=BG_CARD, outline=ACCENT_SOFT_BORDER, width=1, tag="bg")
+        prefix_pill.create_text(pw / 2.0, ph / 2.0, text="live/", fill=ACCENT_BLUE, font=sf(("Consolas", 10, "bold")))
 
         self.ent_suffix = PillEntry(input_row, width=290, height=34, bg_pill=BG_PILL, parent_bg=BG_CARD, font=("Consolas", 10))
         self.ent_suffix.set_text(initial_suffix)
@@ -874,7 +927,7 @@ class StreamNameDialog(tk.Toplevel):
         self.ent_suffix.entry.bind("<Escape>", lambda _e: self._on_cancel())
 
         btn_row = tk.Frame(inner, bg=BG_CARD)
-        btn_row.pack(fill="x", pady=(18, 4))
+        btn_row.pack(fill="x", pady=(sp(18), sp(4)))
 
         PillButton(
             btn_row, text="确定", command=self._on_ok,
@@ -886,7 +939,7 @@ class StreamNameDialog(tk.Toplevel):
             btn_row, text="取消", command=self._on_cancel,
             bg_color=BG_PILL, hover_color=BG_PILL_HOVER, fg_color=TEXT_PRIMARY, border_color=BORDER_CARD,
             height=32, padx=16, font=("Microsoft YaHei", 9, "bold"), parent_bg=BG_CARD
-        ).pack(side="right", padx=(0, 8))
+        ).pack(side="right", padx=(0, sp(8)))
 
         self.grab_set()
         self.wait_window()
@@ -909,16 +962,15 @@ class WhiteCapsuleStreamGUI:
         self.root = root
         self.root.withdraw()
         self.root.title(f"Czq-流媒体推流控制台 {APP_VERSION}")
-        self.win_w = 940
-        self.win_h = 975
-        self.root.minsize(840, 860)
+        self.win_w = sp(940)
+        self.win_h = sp(975)
+        self.root.minsize(sp(840), sp(860))
         self.root.configure(bg=BG_ROOT)
         self._apply_window_icon()
 
         self.process = None
         self.start_ts = None
         self._intentional_stop = False
-        # 引擎生命周期状态：防止连续点击导致重复启动/停止任务
         self._starting = False
         self._stopping = False
         self._stop_requested = False
@@ -934,7 +986,6 @@ class WhiteCapsuleStreamGUI:
         self.stream_pill_status_labels = {}
         self._stream_blink_phase = 0.0
 
-        # 残留引擎清理已放入 start_server() 的后台线程；初始化阶段不再同步执行 taskkill/pkill。
         self.local_ip = get_local_ip()
         self.gateway_ip = get_gateway_ip()
         self.config = self.load_or_create_config()
@@ -973,7 +1024,7 @@ class WhiteCapsuleStreamGUI:
     def _center_window_on_screen(self):
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
-        work_left, work_top, work_right, work_bottom = 0, 0, sw, max(0, sh - 48)
+        work_left, work_top, work_right, work_bottom = 0, 0, sw, max(0, sh - sp(48))
 
         if os.name == "nt":
             try:
@@ -995,14 +1046,18 @@ class WhiteCapsuleStreamGUI:
             except Exception:
                 pass
 
-        actual_w = self.win_w
-        actual_h = self.win_h
-        work_w = max(actual_w, work_right - work_left)
-        work_h = max(actual_h, work_bottom - work_top)
+        work_w = max(sp(640), work_right - work_left)
+        work_h = max(sp(560), work_bottom - work_top)
+
+        # 若当前屏幕有效工作区小于默认窗口（如 4K 200% 缩放下 1080p 逻辑工作区），
+        # 自动收紧窗口尺寸以完整落入单屏工作区内，无需手动拖拽调整。
+        actual_w = min(self.win_w, max(sp(780), work_w - sp(24)))
+        actual_h = min(self.win_h, max(sp(720), work_h - sp(16)))
+        self.root.minsize(min(sp(840), actual_w), min(sp(860), actual_h))
 
         x = work_left + max(0, (work_w - actual_w) // 2)
         centered_y = work_top + max(0, (work_h - actual_h) // 2)
-        y = max(work_top + 6, centered_y - 24)
+        y = max(work_top + sp(4), centered_y - sp(12))
         self.root.geometry(f"{actual_w}x{actual_h}+{x}+{y}")
 
     def _apply_window_icon(self):
@@ -1415,8 +1470,6 @@ class WhiteCapsuleStreamGUI:
             with open(CONFIG_FILE, "w", encoding="utf-8") as f:
                 json.dump(self.config, f, indent=2, ensure_ascii=False)
 
-            # 自启动注册表只在启动校准或用户切换自启动开关时更新；
-            # 每次普通保存/启动都扫描注册表会造成不必要的主线程卡顿。
             self.generate_engine_yaml()
             self.sync_left_and_right(silent=True)
             if not silent:
@@ -1462,62 +1515,71 @@ paths:
 
     def _build_ui(self):
         root_wrap = tk.Frame(self.root, bg=BG_ROOT)
-        root_wrap.pack(fill="both", expand=True, padx=16, pady=14)
+        root_wrap.pack(fill="both", expand=True, padx=sp(16), pady=sp(14))
 
+        # FlClash 风格顶栏：左侧标题 + 右侧轻量胶囊操作组
         header = tk.Frame(root_wrap, bg=BG_ROOT)
-        header.pack(fill="x", pady=(2, 10))
+        header.pack(fill="x", pady=(sp(2), sp(10)))
 
+        title_wrap = tk.Frame(header, bg=BG_ROOT)
+        title_wrap.pack(side="left")
         tk.Label(
-            header, text=f"Czq-流媒体推流控制台 · {APP_VERSION}",
-            bg=BG_ROOT, fg=TEXT_PRIMARY, font=("Microsoft YaHei", 15, "bold")
+            title_wrap, text="Czq-流媒体推流控制台",
+            bg=BG_ROOT, fg=TEXT_PRIMARY, font=sf(("Microsoft YaHei", 15, "bold"))
         ).pack(side="left")
+
+        vw, vh = sp(78), sp(24)
+        ver_badge = tk.Canvas(title_wrap, width=vw, height=vh, bg=BG_ROOT, highlightthickness=0, bd=0)
+        ver_badge.pack(side="left", padx=(sp(8), 0), pady=(sp(2), 0))
+        draw_shape(ver_badge, vw - sp(2), vh, vh // 2, fill=ACCENT_SOFT_BG, parent_bg=BG_ROOT, outline=ACCENT_SOFT_BORDER, width=1, tag="bg")
+        ver_badge.create_text((vw - sp(2)) / 2.0, vh / 2.0, text=APP_VERSION, fill=ACCENT_BLUE, font=sf(("Consolas", 8, "bold")))
 
         PillButton(
             header, text="保存配置", command=lambda: self.save_config(silent=False),
-            bg_color=BG_CARD, hover_color=BG_PILL_HOVER, fg_color=TEXT_PRIMARY, border_color=BORDER_CARD,
+            bg_color=ACCENT_SOFT_BG, hover_color=PUSH_PILL_BG, fg_color=ACCENT_BLUE, border_color=ACCENT_SOFT_BORDER,
             height=32, padx=14, font=("Microsoft YaHei", 9, "bold"), parent_bg=BG_ROOT
         ).pack(side="right")
 
         PillButton(
             header, text="隐藏为小图标", command=self.hide_to_taskbar,
-            bg_color=BG_CARD, hover_color=BG_PILL_HOVER, fg_color=TEXT_PRIMARY, border_color=BORDER_CARD,
+            bg_color=BG_CARD, hover_color=BG_PILL_HOVER, fg_color=TEXT_MUTED, border_color=BORDER_CARD,
             height=32, padx=12, font=("Microsoft YaHei", 9, "bold"), parent_bg=BG_ROOT
-        ).pack(side="right", padx=(0, 6))
+        ).pack(side="right", padx=(0, sp(6)))
 
         PillButton(
             header, text="打开 vMix", command=self.launch_vmix,
-            bg_color=BG_PILL, hover_color=BG_PILL_HOVER, fg_color=ACCENT_BLUE, border_color=BORDER_CARD,
+            bg_color=BG_CARD, hover_color=BG_PILL_HOVER, fg_color=TEXT_PRIMARY, border_color=BORDER_CARD,
             height=32, padx=12, font=("Microsoft YaHei", 9, "bold"), parent_bg=BG_ROOT
-        ).pack(side="right", padx=(0, 6))
+        ).pack(side="right", padx=(0, sp(6)))
 
         PillButton(
             header, text="打开 OBS", command=self.launch_obs,
-            bg_color=BG_PILL, hover_color=BG_PILL_HOVER, fg_color=ACCENT_BLUE, border_color=BORDER_CARD,
+            bg_color=BG_CARD, hover_color=BG_PILL_HOVER, fg_color=TEXT_PRIMARY, border_color=BORDER_CARD,
             height=32, padx=12, font=("Microsoft YaHei", 9, "bold"), parent_bg=BG_ROOT
-        ).pack(side="right", padx=(0, 6))
+        ).pack(side="right", padx=(0, sp(6)))
 
         row1 = tk.Frame(root_wrap, bg=BG_ROOT)
-        row1.pack(fill="x", pady=(0, 10))
+        row1.pack(fill="x", pady=(0, sp(10)))
         row1.columnconfigure(0, weight=1, uniform="top_row")
         row1.columnconfigure(1, weight=1, uniform="top_row")
 
-        hero_card = LightCard(row1, radius=20, pad_x=14, pad_y=16)
-        hero_card.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
-        hero_card.config(height=182)
+        hero_card = LightCard(row1, radius=22, pad_x=15, pad_y=16)
+        hero_card.grid(row=0, column=0, sticky="nsew", padx=(0, sp(6)))
+        hero_card.config(height=sp(184))
 
         hero_in = hero_card.inner
         hero_left = tk.Frame(hero_in, bg=BG_CARD)
-        hero_left.pack(side="left", fill="both", expand=True, pady=2)
+        hero_left.pack(side="left", fill="both", expand=True, pady=sp(2))
 
         status_line = tk.Frame(hero_left, bg=BG_CARD)
         status_line.pack(anchor="w")
-        tk.Label(status_line, text="状态", bg=BG_CARD, fg=TEXT_MUTED, font=("Microsoft YaHei", 9, "bold")).pack(side="left", padx=(0, 8))
-        self.status_badge = tk.Canvas(status_line, width=84, height=26, bg=BG_CARD, highlightthickness=0, bd=0)
+        tk.Label(status_line, text="引擎状态", bg=BG_CARD, fg=TEXT_HINT, font=sf(("Microsoft YaHei", 9, "bold"))).pack(side="left", padx=(0, sp(8)))
+        self.status_badge = tk.Canvas(status_line, width=sp(84), height=sp(26), bg=BG_CARD, highlightthickness=0, bd=0)
         self.status_badge.pack(side="left")
         self._draw_status_badge(False)
 
-        self.lbl_host_big = tk.Label(hero_left, text=self.local_ip, bg=BG_CARD, fg=TEXT_PRIMARY, font=("Consolas", 20, "bold"))
-        self.lbl_host_big.pack(anchor="w", pady=(7, 7))
+        self.lbl_host_big = tk.Label(hero_left, text=self.local_ip, bg=BG_CARD, fg=TEXT_PRIMARY, font=sf(("Consolas", 20, "bold")))
+        self.lbl_host_big.pack(anchor="w", pady=(sp(7), sp(7)))
 
         badges_row = tk.Frame(hero_left, bg=BG_CARD)
         badges_row.pack(anchor="w")
@@ -1527,43 +1589,47 @@ paths:
         res_init = f"{v['max_resolution'].split(' ')[0]} {v['max_fps']}fps"
         lat_init = f"<{t['target_latency_ms']}ms"
 
-        c_res = tk.Canvas(badges_row, width=106, height=26, bg=BG_CARD, highlightthickness=0, bd=0)
-        draw_shape(c_res, 106, 26, 13, fill=BG_PILL, parent_bg=BG_CARD, tag="bg")
-        self.lbl_hero_res = tk.Label(c_res, text=res_init, bg=BG_PILL, fg=TEXT_MUTED, font=("Microsoft YaHei", 8, "bold"))
-        c_res.create_window(53, 13, window=self.lbl_hero_res)
-        c_res.pack(side="left", padx=(0, 6))
+        bw1, bh1 = sp(108), sp(26)
+        c_res = tk.Canvas(badges_row, width=bw1, height=bh1, bg=BG_CARD, highlightthickness=0, bd=0)
+        draw_shape(c_res, bw1, bh1, bh1 // 2, fill=BG_PILL, parent_bg=BG_CARD, outline=BORDER_SUBTLE, width=1, tag="bg")
+        self.lbl_hero_res = tk.Label(c_res, text=res_init, bg=BG_PILL, fg=TEXT_MUTED, font=sf(("Microsoft YaHei", 8, "bold")))
+        c_res.create_window(bw1 / 2.0, bh1 / 2.0, window=self.lbl_hero_res)
+        c_res.pack(side="left", padx=(0, sp(6)))
 
-        c_enc = tk.Canvas(badges_row, width=124, height=26, bg=BG_CARD, highlightthickness=0, bd=0)
-        draw_shape(c_enc, 124, 26, 13, fill=BG_PILL, parent_bg=BG_CARD, tag="bg")
-        c_enc.create_text(62, 13, text="H.265 / H.264 / AV1", fill=TEXT_MUTED, font=("Microsoft YaHei", 8, "bold"))
-        c_enc.pack(side="left", padx=(0, 6))
+        bw2, bh2 = sp(126), sp(26)
+        c_enc = tk.Canvas(badges_row, width=bw2, height=bh2, bg=BG_CARD, highlightthickness=0, bd=0)
+        draw_shape(c_enc, bw2, bh2, bh2 // 2, fill=BG_PILL, parent_bg=BG_CARD, outline=BORDER_SUBTLE, width=1, tag="bg")
+        c_enc.create_text(bw2 / 2.0, bh2 / 2.0, text="H.265 / H.264 / AV1", fill=TEXT_MUTED, font=sf(("Microsoft YaHei", 8, "bold")))
+        c_enc.pack(side="left", padx=(0, sp(6)))
 
-        c_lat = tk.Canvas(badges_row, width=74, height=26, bg=BG_CARD, highlightthickness=0, bd=0)
-        draw_shape(c_lat, 74, 26, 13, fill=BG_PILL, parent_bg=BG_CARD, tag="bg")
-        self.lbl_hero_lat = tk.Label(c_lat, text=lat_init, bg=BG_PILL, fg=TEXT_MUTED, font=("Microsoft YaHei", 8, "bold"))
-        c_lat.create_window(37, 13, window=self.lbl_hero_lat)
+        bw3, bh3 = sp(74), sp(26)
+        c_lat = tk.Canvas(badges_row, width=bw3, height=bh3, bg=BG_CARD, highlightthickness=0, bd=0)
+        draw_shape(c_lat, bw3, bh3, bh3 // 2, fill=BG_PILL, parent_bg=BG_CARD, outline=BORDER_SUBTLE, width=1, tag="bg")
+        self.lbl_hero_lat = tk.Label(c_lat, text=lat_init, bg=BG_PILL, fg=TEXT_MUTED, font=sf(("Microsoft YaHei", 8, "bold")))
+        c_lat.create_window(bw3 / 2.0, bh3 / 2.0, window=self.lbl_hero_lat)
         c_lat.pack(side="left")
 
         meta_row = tk.Frame(hero_left, bg=BG_CARD)
-        meta_row.pack(anchor="w", pady=(9, 0))
-        self.lbl_uptime = tk.Label(meta_row, text="时长 00:00:00", bg=BG_CARD, fg=TEXT_MUTED, font=("Microsoft YaHei", 9))
-        self.lbl_uptime.pack(side="left", padx=(0, 14))
-        tk.Label(meta_row, text=f"内网: {self.local_ip}", bg=BG_CARD, fg=TEXT_MUTED, font=("Consolas", 9)).pack(side="left")
+        meta_row.pack(anchor="w", pady=(sp(9), 0))
+        self.lbl_uptime = tk.Label(meta_row, text="时长 00:00:00", bg=BG_CARD, fg=TEXT_MUTED, font=sf(("Microsoft YaHei", 9)))
+        self.lbl_uptime.pack(side="left", padx=(0, sp(14)))
+        tk.Label(meta_row, text=f"内网: {self.local_ip}", bg=BG_CARD, fg=TEXT_HINT, font=sf(("Consolas", 9))).pack(side="left")
 
-        self.power_btn = tk.Canvas(hero_in, width=84, height=84, bg=BG_CARD, highlightthickness=0, bd=0, cursor="hand2")
-        self.power_btn.pack(side="right", padx=(8, 4), pady=22)
+        pb_size = sp(84)
+        self.power_btn = tk.Canvas(hero_in, width=pb_size, height=pb_size, bg=BG_CARD, highlightthickness=0, bd=0, cursor="hand2")
+        self.power_btn.pack(side="right", padx=(sp(8), sp(4)), pady=sp(22))
         self.power_btn.bind("<Button-1>", lambda _e: self.toggle_server())
         self._draw_power_button(False, animate_start=False)
 
-        spec_card = LightCard(row1, radius=20, pad_x=14, pad_y=16)
-        spec_card.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
-        spec_card.config(height=182)
+        spec_card = LightCard(row1, radius=22, pad_x=15, pad_y=16)
+        spec_card.grid(row=0, column=1, sticky="nsew", padx=(sp(6), 0))
+        spec_card.config(height=sp(184))
 
         spec_in = spec_card.inner
 
         top_spec = tk.Frame(spec_in, bg=BG_CARD)
-        top_spec.pack(fill="x", pady=(1, 8))
-        tk.Label(top_spec, text="画质、延迟与自启", bg=BG_CARD, fg=TEXT_PRIMARY, font=("Microsoft YaHei", 10, "bold")).pack(side="left")
+        top_spec.pack(fill="x", pady=(sp(1), sp(8)))
+        tk.Label(top_spec, text="画质、延迟与自启", bg=BG_CARD, fg=TEXT_PRIMARY, font=sf(("Microsoft YaHei", 10, "bold"))).pack(side="left")
 
         self.var_auto_start = tk.BooleanVar(value=self.config.get("auto_start_on_launch", True))
         self.var_auto_launch = tk.BooleanVar(value=self.config.get("auto_launch_windows", False))
@@ -1571,27 +1637,27 @@ paths:
 
         g_hide = tk.Frame(top_spec, bg=BG_CARD)
         g_hide.pack(side="right")
-        tk.Label(g_hide, text="自启隐藏", bg=BG_CARD, fg=TEXT_MUTED, font=("Microsoft YaHei", 8, "bold")).pack(side="left", padx=(0, 4))
+        tk.Label(g_hide, text="自启隐藏", bg=BG_CARD, fg=TEXT_MUTED, font=sf(("Microsoft YaHei", 8, "bold"))).pack(side="left", padx=(0, sp(4)))
         PillToggle(g_hide, self.var_hide_on_autostart, command=self.on_hide_on_autostart_toggled, width=38, height=20, parent_bg=BG_CARD).pack(side="left")
 
         g_boot = tk.Frame(top_spec, bg=BG_CARD)
-        g_boot.pack(side="right", padx=(0, 10))
-        tk.Label(g_boot, text="开机自启", bg=BG_CARD, fg=TEXT_MUTED, font=("Microsoft YaHei", 8, "bold")).pack(side="left", padx=(0, 4))
+        g_boot.pack(side="right", padx=(0, sp(10)))
+        tk.Label(g_boot, text="开机自启", bg=BG_CARD, fg=TEXT_MUTED, font=sf(("Microsoft YaHei", 8, "bold"))).pack(side="left", padx=(0, sp(4)))
         PillToggle(g_boot, self.var_auto_launch, command=self.on_autostart_toggled, width=38, height=20, parent_bg=BG_CARD).pack(side="left")
 
         g_auto = tk.Frame(top_spec, bg=BG_CARD)
-        g_auto.pack(side="right", padx=(0, 10))
-        tk.Label(g_auto, text="自动推流", bg=BG_CARD, fg=TEXT_MUTED, font=("Microsoft YaHei", 8, "bold")).pack(side="left", padx=(0, 4))
+        g_auto.pack(side="right", padx=(0, sp(10)))
+        tk.Label(g_auto, text="自动推流", bg=BG_CARD, fg=TEXT_MUTED, font=sf(("Microsoft YaHei", 8, "bold"))).pack(side="left", padx=(0, sp(4)))
         PillToggle(g_auto, self.var_auto_start, command=lambda: self.save_config(silent=True), width=38, height=20, parent_bg=BG_CARD).pack(side="left")
 
         r1 = tk.Frame(spec_in, bg=BG_CARD)
-        r1.pack(fill="x", pady=3)
-        tk.Label(r1, text="分辨率 / 帧率", bg=BG_CARD, fg=TEXT_MUTED, font=("Microsoft YaHei", 9)).pack(side="left")
+        r1.pack(fill="x", pady=sp(3))
+        tk.Label(r1, text="分辨率 / 帧率", bg=BG_CARD, fg=TEXT_MUTED, font=sf(("Microsoft YaHei", 9))).pack(side="left")
         self.sel_fps = PillSelect(
             r1, ["60", "50", "30", "24"], str(v["max_fps"]),
             on_change=lambda _v: self.sync_left_and_right(silent=True), width=74, height=28, parent_bg=BG_CARD
         )
-        self.sel_fps.pack(side="right", padx=(6, 0))
+        self.sel_fps.pack(side="right", padx=(sp(6), 0))
         self.sel_res = PillSelect(
             r1, ["3840x2160 (4K)", "2560x1440 (2K)", "1920x1080 (1080p)"], v["max_resolution"],
             on_change=lambda _v: self.sync_left_and_right(silent=True), width=152, height=28, parent_bg=BG_CARD
@@ -1599,11 +1665,11 @@ paths:
         self.sel_res.pack(side="right")
 
         r2 = tk.Frame(spec_in, bg=BG_CARD)
-        r2.pack(fill="x", pady=3)
-        tk.Label(r2, text="延迟(ms) / 公网IP", bg=BG_CARD, fg=TEXT_MUTED, font=("Microsoft YaHei", 9)).pack(side="left")
+        r2.pack(fill="x", pady=sp(3))
+        tk.Label(r2, text="延迟(ms) / 公网IP", bg=BG_CARD, fg=TEXT_MUTED, font=sf(("Microsoft YaHei", 9))).pack(side="left")
         self.btn_fetch_ip = PillButton(
             r2, text="获取IP", command=self.detect_public_ip,
-            bg_color=BG_PILL, hover_color=BG_PILL_HOVER, fg_color=ACCENT_BLUE,
+            bg_color=ACCENT_SOFT_BG, hover_color=PUSH_PILL_BG, fg_color=ACCENT_BLUE, border_color=ACCENT_SOFT_BORDER,
             height=28, padx=11, font=("Microsoft YaHei", 8, "bold"), parent_bg=BG_CARD
         )
         self.ent_pub_ip = PillEntry(r2, width=124, height=28, bg_pill=BG_PILL, parent_bg=BG_CARD, font=("Consolas", 9))
@@ -1611,9 +1677,9 @@ paths:
         self.ent_pub_ip.entry.bind("<KeyRelease>", lambda _e: self.sync_left_and_right(silent=True))
 
         self.lan_info_holder = tk.Frame(r2, bg=BG_CARD)
-        self.lbl_lan_ip = tk.Label(self.lan_info_holder, text=f"IP {self.local_ip}", bg=BG_CARD, fg=TEXT_PRIMARY, font=("Consolas", 8, "bold"))
-        self.lbl_lan_ip.pack(side="right", padx=(6, 0))
-        self.lbl_lan_gw = tk.Label(self.lan_info_holder, text=f"网关 {self.gateway_ip}", bg=BG_CARD, fg=TEXT_MUTED, font=("Consolas", 8))
+        self.lbl_lan_ip = tk.Label(self.lan_info_holder, text=f"IP {self.local_ip}", bg=BG_CARD, fg=TEXT_PRIMARY, font=sf(("Consolas", 8, "bold")))
+        self.lbl_lan_ip.pack(side="right", padx=(sp(6), 0))
+        self.lbl_lan_gw = tk.Label(self.lan_info_holder, text=f"网关 {self.gateway_ip}", bg=BG_CARD, fg=TEXT_HINT, font=sf(("Consolas", 8)))
         self.lbl_lan_gw.pack(side="right")
 
         self.ent_latency = PillEntry(r2, width=56, height=28, bg_pill=BG_PILL, parent_bg=BG_CARD, font=("Consolas", 9))
@@ -1622,24 +1688,24 @@ paths:
         self.ent_latency.pack(side="right")
 
         r3 = tk.Frame(spec_in, bg=BG_CARD)
-        r3.pack(fill="x", pady=3)
-        tk.Label(r3, text="地址模式", bg=BG_CARD, fg=TEXT_MUTED, font=("Microsoft YaHei", 9)).pack(side="left")
+        r3.pack(fill="x", pady=sp(3))
+        tk.Label(r3, text="地址模式", bg=BG_CARD, fg=TEXT_MUTED, font=sf(("Microsoft YaHei", 9))).pack(side="left")
         self.ent_custom_host = PillEntry(r3, width=124, height=28, bg_pill=BG_PILL, parent_bg=BG_CARD, font=("Consolas", 9))
         self.ent_custom_host.set_text(self.config.get("custom_host", ""))
         self.ent_custom_host.entry.bind("<KeyRelease>", lambda _e: self.sync_left_and_right(silent=True))
-        self.ent_custom_host.pack(side="right", padx=(6, 0))
+        self.ent_custom_host.pack(side="right", padx=(sp(6), 0))
         self.mode_pills = {}
         for m_key, m_label in [("custom", "域名"), ("public_ip", "公网"), ("lan", "局域网")]:
             btn = PillButton(
                 r3, text=m_label, command=lambda k=m_key: self.set_network_mode(k),
                 height=28, padx=10, font=("Microsoft YaHei", 8, "bold"), parent_bg=BG_CARD
             )
-            btn.pack(side="right", padx=(4, 0))
+            btn.pack(side="right", padx=(sp(4), 0))
             self.mode_pills[m_key] = btn
         self._refresh_mode_pills()
 
         proto_grid = tk.Frame(root_wrap, bg=BG_ROOT)
-        proto_grid.pack(fill="x", pady=(0, 10))
+        proto_grid.pack(fill="x", pady=(0, sp(10)))
         for col_i in range(3):
             proto_grid.columnconfigure(col_i, weight=1, uniform="proto")
 
@@ -1655,22 +1721,22 @@ paths:
         ]
         self.port_widgets = {}
         for idx, (name, var, port) in enumerate(proto_items):
-            pad_l = 0 if idx == 0 else 5
-            pad_r = 0 if idx == 2 else 5
-            card = LightCard(proto_grid, radius=18, pad_x=14, pad_y=12)
+            pad_l = 0 if idx == 0 else sp(5)
+            pad_r = 0 if idx == 2 else sp(5)
+            card = LightCard(proto_grid, radius=20, pad_x=15, pad_y=12)
             card.grid(row=0, column=idx, sticky="nsew", padx=(pad_l, pad_r))
-            card.config(height=86)
+            card.config(height=sp(88))
 
             cin = card.inner
             top_p = tk.Frame(cin, bg=BG_CARD)
-            top_p.pack(fill="x", pady=(1, 0))
-            tk.Label(top_p, text=name, bg=BG_CARD, fg=TEXT_PRIMARY, font=("Microsoft YaHei", 10, "bold")).pack(side="left")
+            top_p.pack(fill="x", pady=(sp(1), 0))
+            tk.Label(top_p, text=name, bg=BG_CARD, fg=TEXT_PRIMARY, font=sf(("Microsoft YaHei", 10, "bold"))).pack(side="left")
             sw = PillToggle(top_p, var, command=lambda: self.save_config(silent=True), width=48, height=24, parent_bg=BG_CARD)
             sw.pack(side="right")
 
             bot_p = tk.Frame(cin, bg=BG_CARD)
-            bot_p.pack(fill="x", pady=(8, 1))
-            tk.Label(bot_p, text="端口", bg=BG_CARD, fg=TEXT_MUTED, font=("Microsoft YaHei", 9)).pack(side="left")
+            bot_p.pack(fill="x", pady=(sp(8), sp(1)))
+            tk.Label(bot_p, text="监听端口", bg=BG_CARD, fg=TEXT_MUTED, font=sf(("Microsoft YaHei", 9))).pack(side="left")
             pe = PillEntry(bot_p, width=96, height=26, bg_pill=BG_PILL, parent_bg=BG_CARD, font=("Consolas", 9))
             pe.set_text(port)
             pe.entry.bind("<KeyRelease>", lambda _e: self.sync_left_and_right(silent=True))
@@ -1681,21 +1747,19 @@ paths:
         self.ent_srt_port = self.port_widgets["SRT"]
         self.ent_rtsp_port = self.port_widgets["RTSP"]
 
-        stream_card = LightCard(root_wrap, radius=20, pad_x=14, pad_y=14)
-        stream_card.pack(fill="x", pady=(0, 10))
+        stream_card = LightCard(root_wrap, radius=22, pad_x=15, pad_y=14)
+        stream_card.pack(fill="x", pady=(0, sp(10)))
         self.stream_card = stream_card
-        # 基础高度包含一行通道；每增加一行通道，后续自动增加卡片高度。
-        stream_card.config(height=380)
+        stream_card.config(height=sp(382))
 
         sin = stream_card.inner
         bar_top = tk.Frame(sin, bg=BG_CARD)
-        bar_top.pack(fill="x", pady=(2, 10))
+        bar_top.pack(fill="x", pady=(sp(2), sp(10)))
 
-        tk.Label(bar_top, text="多路流", bg=BG_CARD, fg=TEXT_PRIMARY, font=("Microsoft YaHei", 11, "bold")).pack(side="left", padx=(0, 12))
+        tk.Label(bar_top, text="多路流与地址", bg=BG_CARD, fg=TEXT_PRIMARY, font=sf(("Microsoft YaHei", 11, "bold"))).pack(side="left", padx=(0, sp(12)))
 
-        # 通道列表独立占据整行，每行固定最多 3 路，避免状态文字挤压右侧操作按钮。
         self.pill_bar_holder = tk.Frame(sin, bg=BG_CARD)
-        self.pill_bar_holder.pack(fill="x", pady=(0, 7))
+        self.pill_bar_holder.pack(fill="x", pady=(0, sp(7)))
         self.stream_pill_dot_widgets = {}
 
         PillButton(
@@ -1708,30 +1772,30 @@ paths:
             bar_top, text="- 删除", command=self.remove_current_stream,
             bg_color=BG_PILL, hover_color=RED_BG, fg_color=TEXT_MUTED, border_color=BORDER_CARD,
             height=30, padx=12, font=("Microsoft YaHei", 9, "bold"), parent_bg=BG_CARD
-        ).pack(side="right", padx=(0, 6))
+        ).pack(side="right", padx=(0, sp(6)))
 
         PillButton(
             bar_top, text="+ 新增流", command=self.add_stream_dialog,
             bg_color=BG_PILL, hover_color=BG_PILL_HOVER, fg_color=TEXT_PRIMARY, border_color=BORDER_CARD,
             height=30, padx=12, font=("Microsoft YaHei", 9, "bold"), parent_bg=BG_CARD
-        ).pack(side="right", padx=(0, 6))
+        ).pack(side="right", padx=(0, sp(6)))
 
-        # 密钥开关和输入框移到多路流标题栏，紧邻“新增流”按钮左侧。
         key_controls = tk.Frame(bar_top, bg=BG_CARD)
-        key_controls.pack(side="right", padx=(4, 7))
+        key_controls.pack(side="right", padx=(sp(4), sp(7)))
 
-        key_tag_c = tk.Canvas(key_controls, width=130, height=28, bg=BG_CARD, highlightthickness=0, bd=0)
+        kw, kh = sp(132), sp(28)
+        key_tag_c = tk.Canvas(key_controls, width=kw, height=kh, bg=BG_CARD, highlightthickness=0, bd=0)
         key_tag_c.pack(side="left")
-        draw_shape(key_tag_c, 126, 28, 14, fill=BG_PILL, parent_bg=BG_CARD, outline=BORDER_CARD, width=1, tag="bg")
+        draw_shape(key_tag_c, kw - sp(4), kh, kh // 2, fill=BG_PILL, parent_bg=BG_CARD, outline=BORDER_CARD, width=1, tag="bg")
         self.var_cur_key_enabled = tk.BooleanVar(value=False)
         sw_key = PillToggle(key_tag_c, self.var_cur_key_enabled, command=self._on_cur_stream_key_changed, width=36, height=20, parent_bg=BG_PILL)
-        key_tag_c.create_window(23, 14, window=sw_key)
-        self.lbl_cur_key_title = tk.Label(key_tag_c, text="拉流密钥", bg=BG_PILL, fg=TEXT_PRIMARY, font=("Microsoft YaHei", 8, "bold"))
-        key_tag_c.create_window(84, 14, window=self.lbl_cur_key_title)
+        key_tag_c.create_window(sp(23), kh / 2.0, window=sw_key)
+        self.lbl_cur_key_title = tk.Label(key_tag_c, text="拉流密钥", bg=BG_PILL, fg=TEXT_PRIMARY, font=sf(("Microsoft YaHei", 8, "bold")))
+        key_tag_c.create_window(sp(85), kh / 2.0, window=self.lbl_cur_key_title)
 
         self.ent_cur_stream_key = PillEntry(key_controls, width=174, height=28, bg_pill=BG_PILL, parent_bg=BG_CARD, font=("Consolas", 9))
         self.ent_cur_stream_key.entry.bind("<KeyRelease>", lambda _e: self._on_cur_stream_key_changed())
-        self.ent_cur_stream_key.pack(side="left", padx=(5, 0))
+        self.ent_cur_stream_key.pack(side="left", padx=(sp(5), 0))
 
         url_defs = [
             ("push_rtmp", "推流 · RTMP", PUSH_PILL_BG, PUSH_DOT, "#93C5FD", "#1E3A8A"),
@@ -1742,43 +1806,44 @@ paths:
             ("pull_rtsp", "拉流 · RTSP", PULL_PILL_BG, PULL_DOT, "#FDBA74", "#7C2D12"),
         ]
         self.url_entries = {}
+        tw, th = sp(194), sp(30)
         for key, label_txt, pill_bg, dot_col, border_col, txt_col in url_defs:
             row = tk.Frame(sin, bg=BG_CARD)
-            row.pack(fill="x", pady=4)
+            row.pack(fill="x", pady=sp(4))
 
-            tag_c = tk.Canvas(row, width=194, height=30, bg=BG_CARD, highlightthickness=0, bd=0)
+            tag_c = tk.Canvas(row, width=tw, height=th, bg=BG_CARD, highlightthickness=0, bd=0)
             tag_c.pack(side="left")
-            draw_shape(tag_c, 190, 30, 15, fill=pill_bg, parent_bg=BG_CARD, outline=border_col, width=1, tag="bg")
-            tag_c.create_oval(13, 12, 20, 19, fill=dot_col, outline=dot_col)
-            tag_c.create_text(29, 15, text=label_txt, anchor="w", fill=txt_col, font=("Microsoft YaHei", 9, "bold"))
+            draw_shape(tag_c, tw - sp(4), th, th // 2, fill=pill_bg, parent_bg=BG_CARD, outline=border_col, width=1, tag="bg")
+            tag_c.create_oval(sp(13), sp(12), sp(20), sp(19), fill=dot_col, outline=dot_col)
+            tag_c.create_text(sp(29), th / 2.0, text=label_txt, anchor="w", fill=txt_col, font=sf(("Microsoft YaHei", 9, "bold")))
 
-            pe = PillEntry(row, width=480, height=30, readonly=True, bg_pill=BG_PILL, parent_bg=BG_CARD, font=("Consolas", 9))
-            pe.pack(side="left", fill="x", expand=True, padx=(10, 10))
+            pe = PillEntry(row, width=480, height=30, readonly=True, bg_pill=BG_SUBCARD, parent_bg=BG_CARD, font=("Consolas", 9))
+            pe.pack(side="left", fill="x", expand=True, padx=(sp(10), sp(10)))
             self.url_entries[key] = pe
 
             PillButton(
                 row, text="复制", command=lambda k=key: self.copy_url(k),
-                bg_color=BG_PILL, hover_color=ACCENT_BLUE, fg_color=TEXT_PRIMARY, border_color=BORDER_CARD,
+                bg_color=BG_PILL, hover_color=ACCENT_SOFT_BG, fg_color=TEXT_PRIMARY, border_color=BORDER_CARD,
                 height=30, padx=16, font=("Microsoft YaHei", 9, "bold"), parent_bg=BG_CARD
             ).pack(side="right")
 
-        log_card = LightCard(root_wrap, radius=20, pad_x=14, pad_y=12)
+        log_card = LightCard(root_wrap, radius=22, pad_x=15, pad_y=12)
         log_card.pack(fill="both", expand=True)
 
         lin = log_card.inner
-        tk.Label(lin, text="实时引擎日志", bg=BG_CARD, fg=TEXT_PRIMARY, font=("Microsoft YaHei", 11, "bold")).pack(anchor="w", pady=(1, 5))
+        tk.Label(lin, text="实时引擎日志", bg=BG_CARD, fg=TEXT_PRIMARY, font=sf(("Microsoft YaHei", 11, "bold"))).pack(anchor="w", pady=(sp(1), sp(5)))
 
         self.txt_log = tk.Text(
             lin,
-            height=6,
-            bg="#F8FAFC",
+            height=5,
+            bg=BG_SUBCARD,
             fg="#1E293B",
-            insertbackground=TEXT_PRIMARY,
+            insertbackground=ACCENT_BLUE,
             relief="flat",
             bd=0,
-            font=("Consolas", 9),
-            padx=10,
-            pady=6
+            font=sf(("Consolas", 9)),
+            padx=sp(10),
+            pady=sp(6)
         )
         self.txt_log.pack(fill="both", expand=True)
 
@@ -1794,10 +1859,10 @@ paths:
         self.lan_info_holder.pack_forget()
 
         if mode == "lan":
-            self.lan_info_holder.pack(side="right", padx=(6, 0))
+            self.lan_info_holder.pack(side="right", padx=(sp(6), 0))
         else:
-            self.btn_fetch_ip.pack(side="right", padx=(6, 0))
-            self.ent_pub_ip.pack(side="right", padx=(6, 0))
+            self.btn_fetch_ip.pack(side="right", padx=(sp(6), 0))
+            self.ent_pub_ip.pack(side="right", padx=(sp(6), 0))
             if mode == "public_ip" and not self.ent_pub_ip.get().strip():
                 self.detect_public_ip()
 
@@ -1830,6 +1895,7 @@ paths:
             btn.bg_color = ACCENT_BLUE if active else BG_PILL
             btn.hover_color = ACCENT_BLUE_HOVER if active else BG_PILL_HOVER
             btn.fg_color = "#FFFFFF" if active else TEXT_MUTED
+            btn.border_color = "" if active else BORDER_CARD
             btn._redraw()
 
     def set_network_mode(self, mode):
@@ -1861,12 +1927,13 @@ paths:
 
     def _draw_status_badge(self, running: bool):
         self.status_badge.delete("txt")
+        bw, bh = sp(84), sp(26)
         bg = GREEN_BG if running else RED_BG
         fg = GREEN_FG if running else RED_FG
         txt = "运行中" if running else "已停止"
-        draw_shape(self.status_badge, 84, 26, 13, fill=bg, parent_bg=BG_CARD, tag="bg")
-        self.status_badge.create_oval(12, 10, 19, 17, fill=fg, outline=fg, tags="txt")
-        self.status_badge.create_text(50, 13, text=txt, fill=fg, font=("Microsoft YaHei", 9, "bold"), tags="txt")
+        draw_shape(self.status_badge, bw, bh, bh // 2, fill=bg, parent_bg=BG_CARD, tag="bg")
+        self.status_badge.create_oval(sp(12), sp(10), sp(19), sp(17), fill=fg, outline=fg, tags="txt")
+        self.status_badge.create_text(sp(50), bh / 2.0, text=txt, fill=fg, font=sf(("Microsoft YaHei", 9, "bold")), tags="txt")
 
     def _play_power_wave(self, running: bool):
         """启动/停止时播放柔和的光环扫过与粒子环绕动画。"""
@@ -1887,7 +1954,6 @@ paths:
                 return
 
             t = step / float(total_steps)
-            # 按钮轻微弹入后回落，不做夸张缩放。
             pop_in = ease_out_cubic(min(1.0, t / 0.48))
             settle = ease_out_cubic(max(0.0, (t - 0.48) / 0.52))
             scale = 0.93 + 0.12 * pop_in - 0.05 * settle
@@ -1904,27 +1970,29 @@ paths:
 
     def _render_power_static(self, running: bool, scale: float = 1.0, ripples=None, orbit_phase=None):
         self.power_btn.delete("all")
-        cx, cy = 42, 42
+        cx, cy = sp(42), sp(42)
+        stroke_w = max(1, int(round(UI_SCALE)))
 
         if ripples:
             for r_wave, w_col, w_px in ripples:
                 self.power_btn.create_oval(
                     cx - r_wave, cy - r_wave, cx + r_wave, cy + r_wave,
-                    outline=w_col, width=w_px, tags="ripple"
+                    outline=w_col, width=max(1, int(round(w_px * UI_SCALE))), tags="ripple"
                 )
 
-        # 动画期间绘制两段旋转弧线和环绕光点，避免只出现单一圆环。
         if orbit_phase is not None:
             phase = float(orbit_phase)
             accent = ACCENT_BLUE if running else "#64748B"
             glow_strength = 0.35 + 0.45 * math.sin(math.pi * phase)
             halo_col = blend_hex(BG_CARD, accent, 0.16 + 0.16 * glow_strength)
+            r39 = sp(39)
             self.power_btn.create_oval(
-                cx - 39, cy - 39, cx + 39, cy + 39,
-                outline=halo_col, width=2, tags="orbit"
+                cx - r39, cy - r39, cx + r39, cy + r39,
+                outline=halo_col, width=max(2, int(round(2 * UI_SCALE))), tags="orbit"
             )
 
-            for idx, radius in enumerate((35, 40)):
+            for idx, base_rad in enumerate((35, 40)):
+                radius = sp(base_rad)
                 angle = (phase * 430.0 * (1 if idx == 0 else -0.72) + idx * 138.0) % 360.0
                 extent = 66 if idx == 0 else 48
                 mix = 0.42 + 0.40 * math.sin(math.pi * phase + idx * 0.8)
@@ -1932,15 +2000,15 @@ paths:
                 self.power_btn.create_arc(
                     cx - radius, cy - radius, cx + radius, cy + radius,
                     start=angle, extent=extent, style=tk.ARC,
-                    outline=arc_col, width=2 if idx == 0 else 1, tags="orbit"
+                    outline=arc_col, width=max(2, int(round(2 * UI_SCALE))) if idx == 0 else stroke_w, tags="orbit"
                 )
 
-            # 三颗微光沿外圈错位移动，形成短暂的启动/停止反馈。
-            for idx, radius in enumerate((36.5, 39.0, 36.5)):
+            for idx, base_rad in enumerate((36.5, 39.0, 36.5)):
+                radius = base_rad * UI_SCALE
                 angle = math.radians((phase * 520.0 + idx * 120.0) % 360.0)
                 px = cx + math.cos(angle) * radius
                 py = cy + math.sin(angle) * radius
-                dot_r = 1.3 + 0.7 * (0.5 + 0.5 * math.sin(math.pi * phase + idx))
+                dot_r = (1.3 + 0.7 * (0.5 + 0.5 * math.sin(math.pi * phase + idx))) * UI_SCALE
                 dot_col = blend_hex(BG_CARD, accent, 0.62 + 0.25 * (0.5 + 0.5 * math.sin(math.pi * phase + idx)))
                 self.power_btn.create_oval(
                     px - dot_r, py - dot_r, px + dot_r, py + dot_r,
@@ -1949,14 +2017,14 @@ paths:
 
         bg = ACCENT_BLUE if running else "#E2E8F0"
         icon_col = "#FFFFFF" if running else TEXT_PRIMARY
-        r = max(18, min(31, int(round(29 * scale))))
+        r = max(sp(18), min(sp(31), int(round(sp(29) * scale))))
         img_r = r + 2
         d = img_r * 2
 
         if HAS_PIL:
             if not hasattr(self.power_btn, "_btn_cache"):
                 self.power_btn._btn_cache = {}
-            bkey = ("power_v4", d, r, bg)
+            bkey = ("power_v5", d, r, bg)
             if bkey not in self.power_btn._btn_cache:
                 self.power_btn._btn_cache[bkey] = make_aa_round_image(d, d, r, bg, BG_CARD)
             self.power_btn.create_image(cx - img_r, cy - img_r, image=self.power_btn._btn_cache[bkey], anchor="nw", tags="bg")
@@ -1964,13 +2032,13 @@ paths:
             self.power_btn.create_oval(cx - r, cy - r, cx + r, cy + r, fill=bg, outline="", tags="bg")
 
         if running:
-            bar_w = max(5, int(round(5.5 * scale)))
-            bar_h = max(16, int(round(19 * scale)))
-            gap = max(4, int(round(5.5 * scale)))
+            bar_w = max(sp(5), int(round(5.5 * UI_SCALE * scale)))
+            bar_h = max(sp(16), int(round(19 * UI_SCALE * scale)))
+            gap = max(sp(4), int(round(5.5 * UI_SCALE * scale)))
             for sx in (cx - gap - bar_w, cx + gap):
                 sy0 = cy - bar_h // 2
                 if HAS_PIL:
-                    pkey = ("pause_bar_v4", bar_w + 4, bar_h + 4, max(2, bar_w // 2), icon_col, bg)
+                    pkey = ("pause_bar_v5", bar_w + 4, bar_h + 4, max(2, bar_w // 2), icon_col, bg)
                     if not hasattr(self.power_btn, "_icon_cache"):
                         self.power_btn._icon_cache = {}
                     if pkey not in self.power_btn._icon_cache:
@@ -1981,9 +2049,9 @@ paths:
                 else:
                     self.power_btn.create_rectangle(sx, sy0, sx + bar_w, sy0 + bar_h, fill=icon_col, outline="", tags="icon")
         else:
-            p_h = max(18, int(round(20 * scale)))
-            p_w = max(15, int(round(17 * scale)))
-            x0 = cx - p_w // 2 + 2
+            p_h = max(sp(18), int(round(20 * UI_SCALE * scale)))
+            p_w = max(sp(15), int(round(17 * UI_SCALE * scale)))
+            x0 = cx - p_w // 2 + sp(2)
             self.power_btn.create_polygon(
                 x0, cy - p_h // 2,
                 x0, cy + p_h // 2,
@@ -2044,7 +2112,6 @@ paths:
             self._active_stream_paths = set(active_paths or ())
         else:
             self._stream_api_failures += 1
-            # 短暂请求失败时保留上一次状态，连续失败才清除，避免指示灯闪断。
             if self._stream_api_failures >= 3:
                 self._active_stream_paths = set()
             if not self._stream_api_error_logged and self.process and self.process.poll() is None:
@@ -2054,8 +2121,9 @@ paths:
         self._update_stream_activity_ui()
 
     def _update_stream_activity_ui(self):
-        """逐路更新多路流状态；只显示各自通道状态，不再显示容易混淆的全局“等待视频流”。"""
+        """逐路更新多路流状态；只显示各自通道状态。"""
         engine_running = bool(self.process and self.process.poll() is None)
+        d0, d1 = sp(5), sp(11)
 
         for stream_path, status_label in list(self.stream_pill_status_labels.items()):
             try:
@@ -2064,23 +2132,22 @@ paths:
                     status_label.config(text="未启动", fg=TEXT_MUTED)
                     if dot:
                         dot.delete("all")
-                        dot.create_oval(5, 5, 11, 11, fill="#CBD5E1", outline="")
+                        dot.create_oval(d0, d0, d1, d1, fill="#CBD5E1", outline="")
                 elif self._stream_api_failures >= 3:
                     status_label.config(text="检测异常", fg=RED_FG)
                     if dot:
                         dot.delete("all")
-                        dot.create_oval(5, 5, 11, 11, fill=RED_FG, outline="")
+                        dot.create_oval(d0, d0, d1, d1, fill=RED_FG, outline="")
                 elif stream_path_is_online(stream_path, self._active_stream_paths):
                     status_label.config(text="推流中", fg=GREEN_FG)
                 else:
                     status_label.config(text="未推流", fg=TEXT_MUTED)
                     if dot:
                         dot.delete("all")
-                        dot.create_oval(5, 5, 11, 11, fill="#CBD5E1", outline="")
+                        dot.create_oval(d0, d0, d1, d1, fill="#CBD5E1", outline="")
             except tk.TclError:
                 pass
 
-        # 活跃通道的小圆点使用统一的柔和呼吸动画；无流时保持静态灰点。
         any_online = engine_running and self._stream_api_failures < 3 and any(
             stream_path_is_online(path, self._active_stream_paths)
             for path in self.stream_pill_status_labels
@@ -2101,6 +2168,8 @@ paths:
         phase = self._stream_blink_phase
         pulse = 0.5 + 0.5 * math.sin(phase)
         any_online = False
+        center = sp(8)
+        d0, d1 = sp(5), sp(11)
 
         for stream_path, dot in list(self.stream_pill_dot_widgets.items()):
             try:
@@ -2112,18 +2181,18 @@ paths:
                 )
                 if is_online:
                     any_online = True
-                    outer_r = 3.3 + 1.5 * pulse
-                    inner_r = 1.8 + 0.8 * pulse
+                    outer_r = (3.3 + 1.5 * pulse) * UI_SCALE
+                    inner_r = (1.8 + 0.8 * pulse) * UI_SCALE
                     halo = blend_hex(BG_CARD, "#86EFAC", 0.30 + 0.38 * pulse)
                     core = blend_hex("#4ADE80", GREEN_FG, 0.45 + 0.45 * pulse)
-                    dot.create_oval(8-outer_r, 8-outer_r, 8+outer_r, 8+outer_r,
+                    dot.create_oval(center - outer_r, center - outer_r, center + outer_r, center + outer_r,
                                     fill=halo, outline="")
-                    dot.create_oval(8-inner_r, 8-inner_r, 8+inner_r, 8+inner_r,
+                    dot.create_oval(center - inner_r, center - inner_r, center + inner_r, center + inner_r,
                                     fill=core, outline="")
                 elif self._stream_api_failures >= 3 and engine_running:
-                    dot.create_oval(5, 5, 11, 11, fill=RED_FG, outline="")
+                    dot.create_oval(d0, d0, d1, d1, fill=RED_FG, outline="")
                 else:
-                    dot.create_oval(5, 5, 11, 11, fill="#CBD5E1", outline="")
+                    dot.create_oval(d0, d0, d1, d1, fill="#CBD5E1", outline="")
             except tk.TclError:
                 pass
 
@@ -2149,17 +2218,18 @@ paths:
             active = paths[0]
             self.config["active_stream_path"] = active
 
-        # 每行建立三个固定列：第 1–3 路在第一行，第 4–6 路自动进入第二行，以此类推。
+        dot_sz = sp(16)
+        d0, d1 = sp(5), sp(11)
         row_count = max(1, (len(paths) + 2) // 3)
         for row_index in range(row_count):
             row_frame = tk.Frame(self.pill_bar_holder, bg=BG_CARD)
-            row_frame.pack(fill="x", pady=(0, 5) if row_index < row_count - 1 else (0, 0))
+            row_frame.pack(fill="x", pady=(0, sp(5)) if row_index < row_count - 1 else (0, 0))
 
             row_paths = paths[row_index * 3:(row_index + 1) * 3]
             for col_index, p in enumerate(row_paths):
                 is_active = (p == active)
                 item = tk.Frame(row_frame, bg=BG_CARD)
-                item.grid(row=0, column=col_index, sticky="w", padx=(0, 18))
+                item.grid(row=0, column=col_index, sticky="w", padx=(0, sp(18)))
 
                 PillButton(
                     item,
@@ -2175,22 +2245,21 @@ paths:
                     parent_bg=BG_CARD
                 ).pack(side="left")
 
-                dot = tk.Canvas(item, width=16, height=16, bg=BG_CARD,
+                dot = tk.Canvas(item, width=dot_sz, height=dot_sz, bg=BG_CARD,
                                 highlightthickness=0, bd=0)
-                dot.pack(side="left", padx=(6, 1))
-                dot.create_oval(5, 5, 11, 11, fill="#CBD5E1", outline="")
+                dot.pack(side="left", padx=(sp(6), sp(1)))
+                dot.create_oval(d0, d0, d1, d1, fill="#CBD5E1", outline="")
                 self.stream_pill_dot_widgets[p] = dot
 
                 status = tk.Label(
                     item, text="未推流", bg=BG_CARD, fg=TEXT_MUTED,
-                    font=("Microsoft YaHei", 8, "bold")
+                    font=sf(("Microsoft YaHei", 8, "bold"))
                 )
                 status.pack(side="left")
                 self.stream_pill_status_labels[p] = status
 
-        # 卡片高度随通道行数增长；窗口宽度保持不变，不会无限向右延伸。
         if hasattr(self, "stream_card"):
-            self.stream_card.config(height=380 + max(0, row_count - 1) * 36)
+            self.stream_card.config(height=sp(382) + max(0, row_count - 1) * sp(36))
         self._update_stream_activity_ui()
 
     def select_stream_path(self, path):
@@ -2281,11 +2350,9 @@ paths:
             line_count = int(self.txt_log.index("end-1c").split(".")[0])
             max_lines = 2000
             if line_count > max_lines:
-                # 始终保留最新的 max_lines 行。
                 self.txt_log.delete("1.0", f"{line_count - max_lines + 1}.0")
             self.txt_log.see(tk.END)
         except tk.TclError:
-            # 窗口关闭过程中可能收到后台线程迟到的日志回调。
             pass
 
     def toggle_server(self):
@@ -2306,7 +2373,6 @@ paths:
             messagebox.showerror("缺少引擎文件", f"未找到 {ENGINE_BIN}，请将其放在程序同级目录下。")
             return
 
-        # 配置采集和 YAML 写入留在主线程（涉及 Tk 控件读取），进程清理和 Popen 放到后台。
         self.save_config(silent=True)
         self._starting = True
         self._stop_requested = False
@@ -2318,7 +2384,6 @@ paths:
             killed = []
             error = ""
             try:
-                # taskkill/pkill 可能耗时，不能放在 Tk 主线程。
                 killed = terminate_orphan_media_processes()
                 creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
                 proc = subprocess.Popen(
@@ -2390,7 +2455,6 @@ paths:
     def _monitor_engine_health(self):
         proc = self.process
         if proc is not None and proc.poll() is not None and not self._intentional_stop:
-            # 避免健康检查在主线程执行系统级进程清理。
             self._intentional_stop = True
             threading.Thread(
                 target=self._cleanup_after_unexpected_exit,
@@ -2530,5 +2594,6 @@ paths:
 if __name__ == "__main__":
     start_hidden_flag = "--minimized" in sys.argv
     root = tk.Tk()
+    UI_SCALE = detect_ui_scale(root)
     app = WhiteCapsuleStreamGUI(root, start_hidden=start_hidden_flag)
     root.mainloop()
