@@ -32,11 +32,32 @@ try:
 except ImportError:
     HAS_PYSTRAY = False
 
+# Windows 高 DPI 兼容：当前界面大量使用固定像素 Canvas/自绘控件，
+# 因此采用 DPI Unaware 虚拟化，让 Windows 统一缩放整个窗口，避免控件尺寸
+# 与字体尺寸分别缩放而造成错位、挤压和裁切。代价是高缩放比例下文字可能略有
+# 位图缩放感；这是在不重写整套控件布局的前提下更稳定的兼容方案。
+DPI_COMPATIBILITY_MODE = "not-applicable"
 if os.name == "nt":
+    DPI_COMPATIBILITY_MODE = "windows-managed"
     try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        # Windows 10/11：优先设置进程级 DPI Unaware Context，必须在创建 Tk 窗口前执行。
+        set_dpi_context = ctypes.windll.user32.SetProcessDpiAwarenessContext
+        set_dpi_context.argtypes = [ctypes.c_void_p]
+        set_dpi_context.restype = ctypes.c_bool
+        if set_dpi_context(ctypes.c_void_p(-1)):  # DPI_AWARENESS_CONTEXT_UNAWARE
+            DPI_COMPATIBILITY_MODE = "dpi-unaware-context"
+        else:
+            raise OSError("SetProcessDpiAwarenessContext was rejected")
     except Exception:
-        pass
+        try:
+            # Windows 8.1+ 兼容回退；0 = PROCESS_DPI_UNAWARE。
+            result = ctypes.windll.shcore.SetProcessDpiAwareness(0)
+            if result == 0:
+                DPI_COMPATIBILITY_MODE = "dpi-unaware"
+        except Exception:
+            # 可能由 EXE manifest 或宿主进程预先指定了 DPI 模式；不强行切换，
+            # 避免在窗口创建后更改 awareness 造成坐标体系不一致。
+            DPI_COMPATIBILITY_MODE = "manifest-or-system-managed"
 
 if getattr(sys, "frozen", False):
     APP_DIR = os.path.dirname(sys.executable)
@@ -897,6 +918,11 @@ class WhiteCapsuleStreamGUI:
         self.process = None
         self.start_ts = None
         self._intentional_stop = False
+        # 引擎生命周期状态：防止连续点击导致重复启动/停止任务
+        self._starting = False
+        self._stopping = False
+        self._stop_requested = False
+        self._closing = False
         self.tray_icon = None
         self._power_wave_id = None
         self._stream_poll_after_id = None
@@ -908,8 +934,7 @@ class WhiteCapsuleStreamGUI:
         self.stream_pill_status_labels = {}
         self._stream_blink_phase = 0.0
 
-        terminate_orphan_media_processes()
-
+        # 残留引擎清理已放入 start_server() 的后台线程；初始化阶段不再同步执行 taskkill/pkill。
         self.local_ip = get_local_ip()
         self.gateway_ip = get_gateway_ip()
         self.config = self.load_or_create_config()
@@ -1390,7 +1415,8 @@ class WhiteCapsuleStreamGUI:
             with open(CONFIG_FILE, "w", encoding="utf-8") as f:
                 json.dump(self.config, f, indent=2, ensure_ascii=False)
 
-            self._set_windows_autostart(self.var_auto_launch.get())
+            # 自启动注册表只在启动校准或用户切换自启动开关时更新；
+            # 每次普通保存/启动都扫描注册表会造成不必要的主线程卡顿。
             self.generate_engine_yaml()
             self.sync_left_and_right(silent=True)
             if not silent:
@@ -1852,7 +1878,7 @@ paths:
                 pass
             self._power_wave_id = None
 
-        total_steps = 42
+        total_steps = 24
 
         def frame(step=0):
             if step > total_steps:
@@ -1872,7 +1898,7 @@ paths:
                 ripples=None,
                 orbit_phase=t,
             )
-            self._power_wave_id = self.root.after(18, lambda: frame(step + 1))
+            self._power_wave_id = self.root.after(16, lambda: frame(step + 1))
 
         frame(0)
 
@@ -2247,56 +2273,148 @@ paths:
         self.log(f"[已复制] {val}")
 
     def log(self, msg):
-        self.txt_log.insert(tk.END, msg + "\n")
-        self.txt_log.see(tk.END)
+        """追加日志并限制最大行数，避免长期运行导致 Text 控件无限增长。"""
+        if not hasattr(self, "txt_log"):
+            return
+        try:
+            self.txt_log.insert(tk.END, str(msg) + "\n")
+            line_count = int(self.txt_log.index("end-1c").split(".")[0])
+            max_lines = 2000
+            if line_count > max_lines:
+                # 始终保留最新的 max_lines 行。
+                self.txt_log.delete("1.0", f"{line_count - max_lines + 1}.0")
+            self.txt_log.see(tk.END)
+        except tk.TclError:
+            # 窗口关闭过程中可能收到后台线程迟到的日志回调。
+            pass
 
     def toggle_server(self):
+        """总状态按钮：只发起异步任务，不在 Tk 主线程等待系统进程。"""
+        if self._starting or self._stopping:
+            return
         if self.process and self.process.poll() is None:
             self.stop_server()
         else:
             self.start_server()
 
     def start_server(self):
+        if self._starting or self._stopping:
+            return
         if self.process and self.process.poll() is None:
             return
         if not os.path.exists(ENGINE_BIN):
             messagebox.showerror("缺少引擎文件", f"未找到 {ENGINE_BIN}，请将其放在程序同级目录下。")
             return
+
+        # 配置采集和 YAML 写入留在主线程（涉及 Tk 控件读取），进程清理和 Popen 放到后台。
+        self.save_config(silent=True)
+        self._starting = True
+        self._stop_requested = False
+        self._intentional_stop = False
+        self.log("[启动] 正在启动流媒体引擎…")
+
+        def worker():
+            proc = None
+            killed = []
+            error = ""
+            try:
+                # taskkill/pkill 可能耗时，不能放在 Tk 主线程。
+                killed = terminate_orphan_media_processes()
+                creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+                proc = subprocess.Popen(
+                    [ENGINE_BIN, ENGINE_YAML],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    creationflags=creationflags,
+                    bufsize=1
+                )
+            except Exception as exc:
+                error = str(exc)
+
+            try:
+                self.root.after(0, self._on_start_result, proc, error, killed)
+            except tk.TclError:
+                if proc is not None:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+
+        threading.Thread(target=worker, name="MediaMTX-Start", daemon=True).start()
+
+    def _on_start_result(self, proc, error: str, killed):
+        """后台启动任务的主线程回调。"""
+        self._starting = False
+        if self._closing:
+            if proc is not None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            return
+
+        if error or proc is None:
+            self.process = None
+            self.start_ts = None
+            self._draw_status_badge(False)
+            self._draw_power_button(False, animate_start=False)
+            messagebox.showerror("启动失败", error or "无法创建流媒体引擎进程。")
+            return
+
+        self.process = proc
         self.start_ts = time.time()
         self._active_stream_paths = set()
+        self._stream_api_failures = 0
+        self._stream_api_error_logged = False
         self._update_stream_activity_ui()
         self._draw_status_badge(True)
         self._draw_power_button(True, animate_start=True)
 
-        killed = terminate_orphan_media_processes()
         if killed:
-            self.log(f"[进程清理] 检测到残留引擎进程已结束: {', '.join(killed)}")
+            self.log(f"[进程清理] 已清理旧版残留引擎进程：{', '.join(killed)}")
+        self.log(f"[启动] 流媒体引擎已启动，本机监听 IP: {self.local_ip}")
+        threading.Thread(
+            target=self._read_output,
+            args=(proc,),
+            name="MediaMTX-Output",
+            daemon=True
+        ).start()
 
-        self._intentional_stop = False
-        self.save_config(silent=True)
-        try:
-            creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-            self.process = subprocess.Popen(
-                [ENGINE_BIN, ENGINE_YAML],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=creationflags
-            )
-            self.log(f"[启动] 流媒体引擎已就绪，本机监听 IP: {self.local_ip}")
-            threading.Thread(target=self._read_output, daemon=True).start()
-        except Exception as e:
-            messagebox.showerror("启动失败", str(e))
+        if self._stop_requested:
+            self._stop_requested = False
+            self.stop_server()
 
     def _monitor_engine_health(self):
-        if self.process is not None and self.process.poll() is not None and not self._intentional_stop:
-            self.process = None
-            killed = terminate_orphan_media_processes()
-            self.log(f"[异常保护] 检测到引擎异常退出，已执行残留进程清理 ({killed or '无残留'})。")
-            self._on_process_exit()
-        self.root.after(1500, self._monitor_engine_health)
+        proc = self.process
+        if proc is not None and proc.poll() is not None and not self._intentional_stop:
+            # 避免健康检查在主线程执行系统级进程清理。
+            self._intentional_stop = True
+            threading.Thread(
+                target=self._cleanup_after_unexpected_exit,
+                args=(proc,),
+                name="MediaMTX-Cleanup",
+                daemon=True
+            ).start()
+        try:
+            self.root.after(1500, self._monitor_engine_health)
+        except tk.TclError:
+            pass
+
+    def _cleanup_after_unexpected_exit(self, proc):
+        killed = terminate_orphan_media_processes()
+        try:
+            self.root.after(0, self._on_unexpected_exit, proc, killed)
+        except tk.TclError:
+            pass
+
+    def _on_unexpected_exit(self, proc, killed):
+        if self._closing or self.process is not proc:
+            return
+        self.log(f"[异常保护] 引擎异常退出，残留进程清理结果：{killed or '无残留'}")
+        self._on_process_exit(proc)
 
     def _tick_uptime(self):
         if self.process and self.process.poll() is None and self.start_ts:
@@ -2306,17 +2424,43 @@ paths:
             self.lbl_uptime.config(text=f"时长 {h:02d}:{m:02d}:{s:02d}")
         else:
             self.lbl_uptime.config(text="时长 00:00:00")
-        self.root.after(1000, self._tick_uptime)
+        try:
+            self.root.after(1000, self._tick_uptime)
+        except tk.TclError:
+            pass
 
-    def _read_output(self):
-        while self.process and self.process.poll() is None:
-            line = self.process.stdout.readline()
-            if line:
-                self.root.after(0, self.log, line.strip())
-        self.root.after(0, self._on_process_exit)
+    def _read_output(self, proc):
+        """只读取传入的进程，避免 self.process 被替换后读错进程管道。"""
+        try:
+            if proc.stdout is not None:
+                for line in iter(proc.stdout.readline, ""):
+                    line = line.strip()
+                    if line:
+                        try:
+                            self.root.after(0, self.log, line)
+                        except tk.TclError:
+                            break
+        finally:
+            try:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+            except Exception:
+                pass
+            try:
+                self.root.after(0, self._on_process_exit, proc)
+            except tk.TclError:
+                pass
 
-    def _on_process_exit(self):
+    def _on_process_exit(self, proc=None):
+        """进程退出的统一收尾；忽略旧进程的迟到回调，避免覆盖新进程状态。"""
+        if proc is not None and self.process is not proc:
+            return
+        if self._closing:
+            return
+
+        self.process = None
         self.start_ts = None
+        self._stopping = False
         self._active_stream_paths = set()
         self._update_stream_activity_ui()
         self._draw_status_badge(False)
@@ -2324,18 +2468,56 @@ paths:
         self.log("[停止] 流媒体引擎已停止。")
 
     def stop_server(self):
+        """异步停止引擎，点击后立即返回，避免界面等待 wait()/taskkill。"""
+        if self._starting:
+            self._stop_requested = True
+            self.log("[停止] 已收到停止请求，等待启动任务结束…")
+            return
+        proc = self.process
+        if proc is None or proc.poll() is not None:
+            self._on_process_exit(proc)
+            return
+        if self._stopping:
+            return
+
+        self._stopping = True
         self._intentional_stop = True
-        if self.process and self.process.poll() is None:
+        self.log("[停止] 正在停止流媒体引擎…")
+
+        def worker():
             try:
-                self.process.terminate()
-                self.process.wait(timeout=2)
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=1.5)
             except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            try:
+                self.root.after(0, self._on_process_exit, proc)
+            except tk.TclError:
                 pass
-            self.process = None
-        terminate_orphan_media_processes()
+
+        threading.Thread(target=worker, name="MediaMTX-Stop", daemon=True).start()
 
     def on_closing(self):
-        self.stop_server()
+        if self._closing:
+            return
+        self._closing = True
+        proc = self.process
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+            except Exception:
+                pass
         if self.tray_icon is not None:
             try:
                 self.tray_icon.stop()
