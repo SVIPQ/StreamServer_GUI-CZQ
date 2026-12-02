@@ -1,10 +1,4 @@
 name: Build Windows EXE and Installer
-
-on:
-  push:
-    branches: [ "main", "master" ]
-  workflow_dispatch:
-
 jobs:
   build:
     runs-on: windows-latest
