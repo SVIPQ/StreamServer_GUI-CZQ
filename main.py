@@ -8,8 +8,10 @@ import subprocess
 import sys
 import threading
 import time
+import shutil
+import uuid
 import tkinter as tk
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, ttk
 import urllib.request
 
 if os.name == "nt":
@@ -241,6 +243,17 @@ DEFAULT_CONFIG = {
         "live/stream1": {"enabled": False, "key": ""},
         "live/stream2": {"enabled": False, "key": ""},
         "live/stream3": {"enabled": False, "key": ""}
+    },
+    "transcoder": {
+        "ffmpeg_path": "",
+        "encoder_mode": "auto",
+        "audio_enabled": True,
+        "output_resolution": "source",
+        "bitrate_mode": "source",
+        "video_bitrate_kbps": 8000,
+        "auto_start_with_server": True,
+        "reconnect_delay_sec": 2,
+        "channels": []
     }
 }
 
@@ -522,6 +535,21 @@ class PillButton(tk.Canvas):
         self.inner_h = int(self.height_px)
         self.config(width=self.inner_w, height=self.inner_h)
 
+    def set_style(self, text=None, bg_color=None, hover_color=None, fg_color=None, border_color=None):
+        """更新胶囊按钮/状态标签的文字与配色，并重新计算宽度。"""
+        if text is not None:
+            self.text = str(text)
+        if bg_color is not None:
+            self.bg_color = bg_color
+        if hover_color is not None:
+            self.hover_color = hover_color
+        if fg_color is not None:
+            self.fg_color = fg_color
+        if border_color is not None:
+            self.border_color = border_color
+        self._recalc_width()
+        self._redraw()
+
     def _cancel_anim(self):
         if self._anim_id is not None:
             try:
@@ -799,7 +827,7 @@ class PillToggle(tk.Canvas):
 class PillEntry(tk.Canvas):
     """圆润胶囊输入框"""
 
-    def __init__(self, parent, width=120, height=30, readonly=False, bg_pill=BG_PILL, parent_bg=BG_CARD, font=("Consolas", 9)):
+    def __init__(self, parent, width=120, height=30, readonly=False, bg_pill=BG_PILL, parent_bg=BG_CARD, font=("Consolas", 9), textvariable=None):
         self.width_px = sp(width)
         self.height_px = sp(height)
         super().__init__(parent, width=self.width_px, height=self.height_px, bg=parent_bg, highlightthickness=0, bd=0)
@@ -817,7 +845,12 @@ class PillEntry(tk.Canvas):
             readonlybackground=bg_pill,
             relief="flat",
             bd=0,
+            borderwidth=0,
+            highlightthickness=0,
+            highlightbackground=bg_pill,
+            highlightcolor=bg_pill,
             font=sf(font),
+            textvariable=textvariable,
         )
         if readonly:
             self.entry.config(state="readonly")
@@ -997,6 +1030,12 @@ class WhiteCapsuleStreamGUI:
         self.stream_pill_status_labels = {}
         self._stream_blink_phase = 0.0
 
+        # 转码任务与进程独立于 MediaMTX 生命周期管理，避免阻塞 Tk 主线程。
+        self.transcode_jobs = {}
+        self.transcode_processes = {}
+        self.transcode_row_widgets = {}
+        self._transcoder_closing = False
+
         self.local_ip = get_local_ip()
         self.gateway_ip = get_gateway_ip()
         self.config = self.load_or_create_config()
@@ -1018,9 +1057,13 @@ class WhiteCapsuleStreamGUI:
         )
         if not should_hide:
             self.root.deiconify()
+            if getattr(self, "_is_fullscreen", False):
+                self.root.after(100, self._apply_fullscreen_mode)
 
         self._setup_tray_icon()
         self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
+        self.root.bind("<F11>", self._toggle_fullscreen)
+        self.root.bind("<Escape>", self._leave_fullscreen)
 
         self._tick_uptime()
         self._monitor_engine_health()
@@ -1032,11 +1075,8 @@ class WhiteCapsuleStreamGUI:
         if should_hide:
             self.root.after(450, self.hide_to_tray)
 
-    def _center_window_on_screen(self):
-        sw = self.root.winfo_screenwidth()
-        sh = self.root.winfo_screenheight()
-        work_left, work_top, work_right, work_bottom = 0, 0, sw, max(0, sh - sp(48))
-
+    def _get_usable_screen_area(self):
+        """返回不包含 Windows 任务栏的可用工作区 (left, top, width, height)。"""
         if os.name == "nt":
             try:
                 class RECT(ctypes.Structure):
@@ -1048,28 +1088,121 @@ class WhiteCapsuleStreamGUI:
                     ]
 
                 rect = RECT()
-                SPI_GETWORKAREA = 0x0030
-                if ctypes.windll.user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(rect), 0):
-                    work_left = rect.left
-                    work_top = rect.top
-                    work_right = rect.right
-                    work_bottom = rect.bottom
+                spi = ctypes.windll.user32.SystemParametersInfoW
+                spi.argtypes = [ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(RECT), ctypes.c_uint]
+                spi.restype = ctypes.c_bool
+                # SPI_GETWORKAREA 返回扣除了任务栏和停靠工具栏后的主屏工作区。
+                if spi(0x0030, 0, ctypes.byref(rect), 0):
+                    left = int(rect.left)
+                    top = int(rect.top)
+                    width = int(rect.right - rect.left)
+                    height = int(rect.bottom - rect.top)
+                    if width > 0 and height > 0:
+                        return left, top, width, height
             except Exception:
                 pass
 
-        work_w = max(sp(640), work_right - work_left)
-        work_h = max(sp(560), work_bottom - work_top)
+        # 非 Windows 或系统 API 不可用时，退回 Tk 报告的屏幕范围。
+        try:
+            width = int(self.root.winfo_screenwidth())
+            height = int(self.root.winfo_screenheight())
+            return 0, 0, max(1, width), max(1, height)
+        except Exception:
+            return 0, 0, sp(1280), sp(720)
 
-        # 若当前屏幕有效工作区小于默认窗口（如 4K 200% 缩放下 1080p 逻辑工作区），
-        # 自动收紧窗口尺寸以完整落入单屏工作区内，无需手动拖拽调整。
-        actual_w = min(self.win_w, max(sp(780), work_w - sp(24)))
-        actual_h = min(self.win_h, max(sp(720), work_h - sp(16)))
-        self.root.minsize(min(sp(840), actual_w), min(sp(860), actual_h))
+    def _center_window_on_screen(self):
+        """启动时在屏幕可用工作区内居中显示普通窗口，不覆盖任务栏。"""
+        self._is_fullscreen = False
+        try:
+            self.root.update_idletasks()
+            self.root.attributes("-fullscreen", False)
+            self.root.state("normal")
 
-        x = work_left + max(0, (work_w - actual_w) // 2)
-        centered_y = work_top + max(0, (work_h - actual_h) // 2)
-        y = max(work_top + sp(4), centered_y - sp(12))
-        self.root.geometry(f"{actual_w}x{actual_h}+{x}+{y}")
+            work_left, work_top, work_w, work_h = self._get_usable_screen_area()
+
+            # 留出额外安全边距，避免标题栏/窗口边框压到任务栏；
+            # 工作区 API 已扣除任务栏，此处再留少量视觉间距。
+            safe_margin_x = sp(24)
+            safe_margin_y = sp(28)
+            available_w = max(sp(520), work_w - safe_margin_x * 2)
+            available_h = max(sp(480), work_h - safe_margin_y * 2)
+
+            desired_w = max(sp(760), int(getattr(self, "win_w", sp(940))))
+            desired_h = max(sp(680), int(getattr(self, "win_h", sp(975))))
+            width = min(desired_w, available_w)
+            height = min(desired_h, available_h)
+
+            # 当屏幕可用高度不足时同步降低最小窗口高度，防止 Tk 因 minsize
+            # 把窗口重新撑出工作区。
+            min_w = min(sp(840), width)
+            min_h = min(sp(680), height)
+            self.root.minsize(min_w, min_h)
+
+            x = work_left + max(0, (work_w - width) // 2)
+            y = work_top + max(0, (work_h - height) // 2)
+            self._windowed_geometry = (width, height, x, y)
+            self.root.geometry(f"{width}x{height}+{x}+{y}")
+            self.root.update_idletasks()
+        except Exception:
+            self._is_fullscreen = False
+            try:
+                self.root.attributes("-fullscreen", False)
+                self.root.state("normal")
+            except Exception:
+                pass
+
+    def _restore_windowed_geometry(self):
+        """退出全屏时恢复进入全屏前的窗口尺寸和位置。"""
+        try:
+            self.root.attributes("-fullscreen", False)
+            self.root.state("normal")
+            geometry = getattr(self, "_windowed_geometry", None)
+            if geometry:
+                width, height, x, y = geometry
+                self.root.geometry(f"{width}x{height}+{x}+{y}")
+        except Exception:
+            pass
+
+    def _apply_fullscreen_mode(self):
+        if not getattr(self, "_is_fullscreen", False):
+            return
+        try:
+            self.root.attributes("-fullscreen", True)
+        except Exception:
+            try:
+                self.root.state("zoomed")
+            except Exception:
+                pass
+
+    def _toggle_fullscreen(self, _event=None):
+        entering_fullscreen = not bool(getattr(self, "_is_fullscreen", False))
+        if entering_fullscreen:
+            try:
+                self.root.update_idletasks()
+                self._windowed_geometry = (
+                    self.root.winfo_width(), self.root.winfo_height(),
+                    self.root.winfo_x(), self.root.winfo_y(),
+                )
+            except Exception:
+                pass
+        self._is_fullscreen = entering_fullscreen
+        if self._is_fullscreen:
+            try:
+                self.root.attributes("-fullscreen", True)
+            except Exception:
+                try:
+                    self.root.state("zoomed")
+                except Exception:
+                    pass
+        else:
+            self._restore_windowed_geometry()
+        return "break"
+
+    def _leave_fullscreen(self, _event=None):
+        if getattr(self, "_is_fullscreen", False):
+            self._is_fullscreen = False
+            self._restore_windowed_geometry()
+        return "break"
 
     def _apply_window_icon(self):
         candidates = [ICON_FILE]
@@ -1160,6 +1293,8 @@ class WhiteCapsuleStreamGUI:
             self.root.deiconify()
             self.root.lift()
             self.root.focus_force()
+            if getattr(self, "_is_fullscreen", False):
+                self.root.after(80, self._apply_fullscreen_mode)
         except Exception:
             pass
 
@@ -1481,6 +1616,8 @@ class WhiteCapsuleStreamGUI:
             with open(CONFIG_FILE, "w", encoding="utf-8") as f:
                 json.dump(self.config, f, indent=2, ensure_ascii=False)
 
+            if hasattr(self, "var_ffmpeg_path"):
+                self.save_transcoder_settings(silent=True)
             self.generate_engine_yaml()
             self.sync_left_and_right(silent=True)
             if not silent:
@@ -1525,7 +1662,48 @@ paths:
             f.write(yaml_content)
 
     def _build_ui(self):
-        root_wrap = tk.Frame(self.root, bg=BG_ROOT)
+        # 页面切换使用与第一页一致的圆润胶囊按钮，不再显示方形 Notebook 页签。
+        style = ttk.Style()
+        try:
+            style.theme_use("clam")
+        except Exception:
+            pass
+        style.configure(
+            "Czq.Vertical.TScrollbar",
+            background=BG_PILL, troughcolor=BG_CARD,
+            bordercolor=BG_CARD, lightcolor=BG_PILL, darkcolor=BG_PILL,
+            arrowcolor=TEXT_HINT, relief="flat", borderwidth=0,
+            arrowsize=sp(10), width=sp(9),
+        )
+
+        page_nav = tk.Frame(self.root, bg=BG_ROOT)
+        page_nav.pack(fill="x", padx=sp(18), pady=(sp(10), sp(4)), anchor="nw")
+        page_nav_inner = tk.Frame(page_nav, bg=BG_ROOT)
+        # 页面切换胶囊固定在窗口左上方，不再居中显示。
+        page_nav_inner.pack(anchor="w", side="left")
+        self.btn_page_server = PillButton(
+            page_nav_inner, text="服务器管理", command=lambda: self._switch_main_page("server"),
+            bg_color=ACCENT_BLUE, hover_color=ACCENT_BLUE_HOVER, fg_color="#FFFFFF",
+            height=34, padx=20, font=("Microsoft YaHei", 9, "bold"), parent_bg=BG_ROOT
+        )
+        self.btn_page_server.pack(side="left", padx=(0, sp(6)))
+        self.btn_page_transcoder = PillButton(
+            page_nav_inner, text="转码管理", command=lambda: self._switch_main_page("transcoder"),
+            bg_color=BG_PILL, hover_color=BG_PILL_HOVER, fg_color=TEXT_MUTED,
+            border_color=BORDER_CARD, height=34, padx=20,
+            font=("Microsoft YaHei", 9, "bold"), parent_bg=BG_ROOT
+        )
+        self.btn_page_transcoder.pack(side="left")
+
+        self.page_container = tk.Frame(self.root, bg=BG_ROOT)
+        self.page_container.pack(fill="both", expand=True)
+        self.server_tab = tk.Frame(self.page_container, bg=BG_ROOT)
+        self.transcoder_tab = tk.Frame(self.page_container, bg=BG_ROOT)
+        self._active_main_page = "server"
+        self.server_tab.pack(fill="both", expand=True)
+        self.transcoder_tab.pack_forget()
+
+        root_wrap = tk.Frame(self.server_tab, bg=BG_ROOT)
         root_wrap.pack(fill="both", expand=True, padx=sp(16), pady=sp(14))
 
         # FlClash 风格顶栏：左侧标题 + 右侧轻量胶囊操作组
@@ -1857,6 +2035,1069 @@ paths:
             pady=sp(6)
         )
         self.txt_log.pack(fill="both", expand=True)
+
+        self._build_transcoder_ui(self.transcoder_tab)
+
+    def _switch_main_page(self, page):
+        """在服务器管理页与转码页之间切换，并同步胶囊按钮选中态。"""
+        page = "transcoder" if page == "transcoder" else "server"
+        if page == self._active_main_page:
+            return
+        if page == "transcoder":
+            self.server_tab.pack_forget()
+            self.transcoder_tab.pack(fill="both", expand=True)
+        else:
+            self.transcoder_tab.pack_forget()
+            self.server_tab.pack(fill="both", expand=True)
+        self._active_main_page = page
+
+        self.btn_page_server.set_style(
+            bg_color=ACCENT_BLUE if page == "server" else BG_PILL,
+            hover_color=ACCENT_BLUE_HOVER if page == "server" else BG_PILL_HOVER,
+            fg_color="#FFFFFF" if page == "server" else TEXT_MUTED,
+            border_color="" if page == "server" else BORDER_CARD,
+        )
+        self.btn_page_transcoder.set_style(
+            bg_color=ACCENT_BLUE if page == "transcoder" else BG_PILL,
+            hover_color=ACCENT_BLUE_HOVER if page == "transcoder" else BG_PILL_HOVER,
+            fg_color="#FFFFFF" if page == "transcoder" else TEXT_MUTED,
+            border_color="" if page == "transcoder" else BORDER_CARD,
+        )
+
+    # ======================== RTMP H.265 / H.264 转码模块 ========================
+
+    def _get_transcoder_config(self):
+        if not isinstance(self.config.get("transcoder"), dict):
+            self.config["transcoder"] = {}
+        cfg = self.config.setdefault("transcoder", {})
+        defaults = {
+            "ffmpeg_path": "",
+            "encoder_mode": "auto",
+            "audio_enabled": True,
+            "output_resolution": "source",
+            "bitrate_mode": "source",
+            "video_bitrate_kbps": 8000,
+            "auto_start_with_server": True,
+            "reconnect_delay_sec": 2,
+            "channels": [],
+        }
+        # 首次升级到胶囊转码界面时，将“随 MediaMTX 启动转码”默认设为开启。
+        # 写入迁移标记后，用户以后手动关闭也会被保留，不会每次启动都强行打开。
+        if not cfg.get("_autostart_default_migrated_v1", False):
+            cfg["auto_start_with_server"] = True
+            cfg["_autostart_default_migrated_v1"] = True
+        for key, value in defaults.items():
+            if key not in cfg:
+                cfg[key] = value
+        if not isinstance(cfg.get("channels"), list):
+            cfg["channels"] = []
+        return cfg
+
+    def _build_transcoder_ui(self, parent):
+        outer = tk.Frame(parent, bg=BG_ROOT)
+        outer.pack(fill="both", expand=True, padx=sp(18), pady=sp(12))
+
+        header = tk.Frame(outer, bg=BG_ROOT)
+        header.pack(fill="x", pady=(0, sp(10)))
+        title_box = tk.Frame(header, bg=BG_ROOT)
+        title_box.pack(side="left", fill="x", expand=True)
+        tk.Label(
+            title_box, text="RTMP 智能转码管理", bg=BG_ROOT, fg=TEXT_PRIMARY,
+            font=sf(("Microsoft YaHei", 18, "bold"))
+        ).pack(anchor="w")
+        tk.Label(
+            title_box,
+            text="自动识别 H.265 / H.264：H.265 转为 H.264；H.264 在保持原分辨率时优先直通",
+            bg=BG_ROOT, fg=TEXT_MUTED, font=sf(("Microsoft YaHei", 9))
+        ).pack(anchor="w", pady=(sp(3), 0))
+        self.lbl_transcoder_overall = PillButton(
+            header, text="转码服务待命", command=None,
+            bg_color=ACCENT_SOFT_BG, hover_color=ACCENT_SOFT_BG,
+            fg_color=ACCENT_BLUE, border_color=ACCENT_SOFT_BORDER,
+            height=32, padx=14, font=("Microsoft YaHei", 9, "bold"), parent_bg=BG_ROOT
+        )
+        self.lbl_transcoder_overall.pack(side="right", padx=(sp(8), 0))
+
+        cfg = self._get_transcoder_config()
+        settings_card = LightCard(outer, radius=22, pad_x=18, pad_y=13)
+        settings_card.pack(fill="x", pady=(0, sp(10)))
+        settings_card.config(height=sp(260))
+        sin = settings_card.inner
+
+        tk.Label(sin, text="转码设置", bg=BG_CARD, fg=TEXT_PRIMARY,
+                 font=sf(("Microsoft YaHei", 11, "bold"))).pack(anchor="w", pady=(0, sp(7)))
+
+        ffmpeg_row = tk.Frame(sin, bg=BG_CARD)
+        ffmpeg_row.pack(fill="x", pady=(0, sp(7)))
+        tk.Label(ffmpeg_row, text="FFmpeg 程序", bg=BG_CARD, fg=TEXT_MUTED,
+                 font=sf(("Microsoft YaHei", 9)), width=12, anchor="w").pack(side="left")
+        self.var_ffmpeg_path = tk.StringVar(value=str(cfg.get("ffmpeg_path", "")))
+        self.ent_ffmpeg_path = PillEntry(
+            ffmpeg_row, width=330, height=32, bg_pill=BG_SUBCARD, parent_bg=BG_CARD,
+            font=("Consolas", 9), textvariable=self.var_ffmpeg_path
+        )
+        self.ent_ffmpeg_path.pack(side="left", fill="x", expand=True, padx=(0, sp(8)))
+        PillButton(
+            ffmpeg_row, text="浏览…", command=self._browse_ffmpeg,
+            bg_color=BG_PILL, hover_color=BG_PILL_HOVER, fg_color=TEXT_PRIMARY,
+            border_color=BORDER_CARD, height=30, padx=14,
+            font=("Microsoft YaHei", 8, "bold"), parent_bg=BG_CARD
+        ).pack(side="left")
+        PillButton(
+            ffmpeg_row, text="检测环境", command=self._detect_transcoder_environment,
+            bg_color=ACCENT_SOFT_BG, hover_color=PUSH_PILL_BG, fg_color=ACCENT_BLUE,
+            border_color=ACCENT_SOFT_BORDER, height=30, padx=14,
+            font=("Microsoft YaHei", 8, "bold"), parent_bg=BG_CARD
+        ).pack(side="left", padx=(sp(7), 0))
+
+        option_row = tk.Frame(sin, bg=BG_CARD)
+        option_row.pack(fill="x", pady=(0, sp(1)))
+        tk.Label(option_row, text="编码方式", bg=BG_CARD, fg=TEXT_MUTED,
+                 font=sf(("Microsoft YaHei", 9))).pack(side="left")
+        encoder_options = [
+            "自动（优先 AMD，失败回退 CPU）",
+            "AMD 硬件编码（AMF）",
+            "CPU 软件编码（x264）",
+        ]
+        self.var_encoder_mode = tk.StringVar(value={
+            "auto": encoder_options[0], "amd": encoder_options[1], "cpu": encoder_options[2]
+        }.get(cfg.get("encoder_mode", "auto"), encoder_options[0]))
+        self.cmb_encoder_mode = PillSelect(
+            option_row, encoder_options, self.var_encoder_mode.get(),
+            on_change=lambda value: self.var_encoder_mode.set(value),
+            width=276, height=30, parent_bg=BG_CARD
+        )
+        self.cmb_encoder_mode.pack(side="left", padx=(sp(8), sp(18)))
+
+        audio_group = tk.Frame(option_row, bg=BG_CARD)
+        audio_group.pack(side="left", padx=(sp(3), 0))
+        self.var_transcode_audio = tk.BooleanVar(value=bool(cfg.get("audio_enabled", True)))
+        PillToggle(audio_group, self.var_transcode_audio, width=42, height=22, parent_bg=BG_CARD).pack(side="left")
+        tk.Label(audio_group, text="保留音频", bg=BG_CARD, fg=TEXT_PRIMARY,
+                 font=sf(("Microsoft YaHei", 9))).pack(side="left", padx=(sp(6), 0))
+
+        auto_group = tk.Frame(option_row, bg=BG_CARD)
+        auto_group.pack(side="right")
+        self.var_transcode_autostart = tk.BooleanVar(value=bool(cfg.get("auto_start_with_server", True)))
+        PillToggle(auto_group, self.var_transcode_autostart, width=42, height=22, parent_bg=BG_CARD).pack(side="left")
+        tk.Label(auto_group, text="随 MediaMTX 启动转码", bg=BG_CARD, fg=TEXT_PRIMARY,
+                 font=sf(("Microsoft YaHei", 9))).pack(side="left", padx=(sp(6), 0))
+
+        video_row = tk.Frame(sin, bg=BG_CARD)
+        video_row.pack(fill="x", pady=(sp(7), 0))
+        tk.Label(video_row, text="输出分辨率", bg=BG_CARD, fg=TEXT_MUTED,
+                 font=sf(("Microsoft YaHei", 9))).pack(side="left")
+        resolution_labels = {
+            "source": "保持原始分辨率",
+            "1080p": "最高 1080p（最长边不超过 1920）",
+            "720p": "最高 720p（最长边不超过 1280）",
+        }
+        current_resolution = str(cfg.get("output_resolution", "source"))
+        if current_resolution not in resolution_labels:
+            current_resolution = "source"
+        self.var_transcode_resolution = tk.StringVar(value=resolution_labels[current_resolution])
+        self.cmb_transcode_resolution = PillSelect(
+            video_row, list(resolution_labels.values()), self.var_transcode_resolution.get(),
+            on_change=lambda value: self.var_transcode_resolution.set(value),
+            width=310, height=30, parent_bg=BG_CARD
+        )
+        self.cmb_transcode_resolution.pack(side="left", padx=(sp(8), sp(20)))
+
+        rate_row = tk.Frame(sin, bg=BG_CARD)
+        rate_row.pack(fill="x", pady=(sp(7), 0))
+        tk.Label(rate_row, text="码率策略", bg=BG_CARD, fg=TEXT_MUTED,
+                 font=sf(("Microsoft YaHei", 9))).pack(side="left")
+        bitrate_labels = {
+            "source": "读取输入码率（读取不到则用回退值）",
+            "quality": "自动画质优化",
+            "manual": "手动指定码率",
+        }
+        current_bitrate_mode = str(cfg.get("bitrate_mode", "source"))
+        if current_bitrate_mode not in bitrate_labels:
+            current_bitrate_mode = "source"
+        self.var_transcode_bitrate_mode = tk.StringVar(value=bitrate_labels[current_bitrate_mode])
+        self.cmb_transcode_bitrate_mode = PillSelect(
+            rate_row, list(bitrate_labels.values()), self.var_transcode_bitrate_mode.get(),
+            on_change=lambda value: self.var_transcode_bitrate_mode.set(value),
+            width=330, height=30, parent_bg=BG_CARD
+        )
+        self.cmb_transcode_bitrate_mode.pack(side="left", padx=(sp(8), sp(18)))
+        tk.Label(rate_row, text="手动/回退码率", bg=BG_CARD, fg=TEXT_MUTED,
+                 font=sf(("Microsoft YaHei", 9))).pack(side="left")
+        bitrate_values = ["2500", "3500", "4000", "5000", "6000", "8000", "10000", "12000", "16000"]
+        bitrate_default = str(cfg.get("video_bitrate_kbps", 8000))
+        if bitrate_default not in bitrate_values:
+            bitrate_default = "8000"
+        self.var_transcode_bitrate = tk.StringVar(value=bitrate_default)
+        self.cmb_transcode_bitrate = PillSelect(
+            rate_row, bitrate_values, bitrate_default,
+            on_change=lambda value: self.var_transcode_bitrate.set(value),
+            width=100, height=30, parent_bg=BG_CARD
+        )
+        self.cmb_transcode_bitrate.pack(side="left", padx=(sp(8), sp(8)))
+        tk.Label(rate_row, text="Kbps", bg=BG_CARD, fg=TEXT_MUTED,
+                 font=sf(("Microsoft YaHei", 9))).pack(side="left")
+
+        action_row = tk.Frame(sin, bg=BG_CARD)
+        action_row.pack(fill="x", pady=(sp(9), 0))
+        PillButton(
+            action_row, text="保存转码设置", command=lambda: self.save_transcoder_settings(False),
+            bg_color=ACCENT_BLUE, hover_color=ACCENT_BLUE_HOVER, fg_color="#FFFFFF",
+            height=31, padx=17, font=("Microsoft YaHei", 9, "bold"), parent_bg=BG_CARD
+        ).pack(side="left")
+        tk.Label(
+            action_row,
+            text="AMD 模式使用 AMF；H.265 解码优先使用软件解码以提高兼容性。",
+            bg=BG_CARD, fg=TEXT_HINT, font=sf(("Microsoft YaHei", 8))
+        ).pack(side="left", padx=(sp(12), 0))
+
+        channel_card = LightCard(outer, radius=22, pad_x=18, pad_y=12)
+        channel_card.pack(fill="both", expand=True, pady=(0, sp(8)))
+        self.transcode_channel_card = channel_card
+        cin = channel_card.inner
+
+        channel_header = tk.Frame(cin, bg=BG_CARD)
+        channel_header.pack(fill="x", pady=(0, sp(8)))
+        tk.Label(channel_header, text="转码通道", bg=BG_CARD, fg=TEXT_PRIMARY,
+                 font=sf(("Microsoft YaHei", 11, "bold"))).pack(side="left")
+        PillButton(
+            channel_header, text="全部停止", command=self.stop_all_transcoders,
+            bg_color=RED_BG, hover_color="#FECACA", fg_color=RED_FG,
+            height=30, padx=13, font=("Microsoft YaHei", 8, "bold"), parent_bg=BG_CARD
+        ).pack(side="right")
+        PillButton(
+            channel_header, text="全部启动", command=self.start_all_transcoders,
+            bg_color=GREEN_BG, hover_color="#BBF7D0", fg_color=GREEN_FG,
+            height=30, padx=13, font=("Microsoft YaHei", 8, "bold"), parent_bg=BG_CARD
+        ).pack(side="right", padx=(0, sp(7)))
+        PillButton(
+            channel_header, text="导入服务器现有通道", command=self.import_server_stream_paths,
+            bg_color=BG_PILL, hover_color=BG_PILL_HOVER, fg_color=TEXT_PRIMARY,
+            border_color=BORDER_CARD, height=30, padx=13,
+            font=("Microsoft YaHei", 8, "bold"), parent_bg=BG_CARD
+        ).pack(side="right", padx=(0, sp(7)))
+
+        add_card = LightCard(cin, radius=17, bg_card=BG_SUBCARD, border=BORDER_SUBTLE,
+                             parent_bg=BG_CARD, pad_x=12, pad_y=8)
+        add_card.pack(fill="x", expand=True, pady=(0, sp(8)))
+        add_card.config(height=sp(88))
+        add_row = add_card.inner
+        tk.Label(add_row, text="输入路径", bg=BG_SUBCARD, fg=TEXT_MUTED,
+                 font=sf(("Microsoft YaHei", 8, "bold"))).grid(row=0, column=0, sticky="w", padx=(sp(5), sp(6)))
+        tk.Label(add_row, text="输出路径（自动建议 *_h264）", bg=BG_SUBCARD, fg=TEXT_MUTED,
+                 font=sf(("Microsoft YaHei", 8, "bold"))).grid(row=0, column=1, sticky="w", padx=(sp(5), sp(6)))
+        default_input = self.config.get("active_stream_path", "live/stream1")
+        self.var_new_transcode_input = tk.StringVar(value=default_input)
+        self.var_new_transcode_output = tk.StringVar(value=self._suggest_transcode_output(default_input))
+        self._last_suggested_transcode_input = default_input
+        input_entry = PillEntry(
+            add_row, width=220, height=30, bg_pill="#FFFFFF", parent_bg=BG_SUBCARD,
+            font=("Consolas", 9), textvariable=self.var_new_transcode_input
+        )
+        output_entry = PillEntry(
+            add_row, width=220, height=30, bg_pill="#FFFFFF", parent_bg=BG_SUBCARD,
+            font=("Consolas", 9), textvariable=self.var_new_transcode_output
+        )
+        input_entry.grid(row=1, column=0, sticky="ew", padx=(sp(4), sp(6)), pady=(sp(4), 0))
+        output_entry.grid(row=1, column=1, sticky="ew", padx=(sp(4), sp(6)), pady=(sp(4), 0))
+        add_row.columnconfigure(0, weight=1)
+        add_row.columnconfigure(1, weight=1)
+        input_entry.entry.bind("<KeyRelease>", self._on_new_transcode_input_changed)
+        PillButton(
+            add_row, text="＋ 添加通道", command=self.add_transcode_channel,
+            bg_color=ACCENT_BLUE, hover_color=ACCENT_BLUE_HOVER, fg_color="#FFFFFF",
+            height=30, padx=15, font=("Microsoft YaHei", 8, "bold"), parent_bg=BG_SUBCARD
+        ).grid(row=1, column=2, padx=sp(7), pady=(sp(4), 0), sticky="e")
+
+        list_wrap = tk.Frame(cin, bg=BG_CARD)
+        list_wrap.pack(fill="both", expand=True)
+        self.transcode_list_canvas = tk.Canvas(list_wrap, bg=BG_CARD, highlightthickness=0, bd=0)
+        list_scroll = ttk.Scrollbar(
+            list_wrap, orient="vertical", style="Czq.Vertical.TScrollbar",
+            command=self.transcode_list_canvas.yview
+        )
+        self.transcode_list_canvas.configure(yscrollcommand=list_scroll.set)
+        self.transcode_list_canvas.pack(side="left", fill="both", expand=True)
+        list_scroll.pack(side="right", fill="y")
+        self.transcode_list_frame = tk.Frame(self.transcode_list_canvas, bg=BG_CARD)
+        self.transcode_list_window = self.transcode_list_canvas.create_window(
+            (0, 0), window=self.transcode_list_frame, anchor="nw"
+        )
+        self.transcode_list_frame.bind(
+            "<Configure>", lambda _e: self.transcode_list_canvas.configure(
+                scrollregion=self.transcode_list_canvas.bbox("all")
+            )
+        )
+        self.transcode_list_canvas.bind(
+            "<Configure>", lambda e: self.transcode_list_canvas.itemconfigure(
+                self.transcode_list_window, width=e.width
+            )
+        )
+        self.transcode_list_canvas.bind_all("<MouseWheel>", self._transcode_mousewheel, add="+")
+
+        footer = tk.Frame(outer, bg=BG_ROOT)
+        footer.pack(fill="x")
+        tk.Label(
+            footer,
+            text="低延迟策略：可保持源分辨率，或将高于目标的画面缩小到最高 1080p/720p（不放大低分辨率源）；不强制改变输入帧率。H.264 在无需缩放时直接复制视频码流；需要缩放或输入 H.265 时才重新编码。输入码率元数据缺失时使用回退码率。重编码不能保证像素级无损。快捷键：F11 切换全屏/窗口，Esc 退出全屏。",
+            bg=BG_ROOT, fg=TEXT_HINT, font=sf(("Microsoft YaHei", 8)), anchor="w", justify="left", wraplength=1800
+        ).pack(fill="x")
+        self._refresh_transcode_channel_rows()
+        self._refresh_transcoder_overall_status()
+
+    def _transcode_mousewheel(self, event):
+        try:
+            if self._active_main_page == "transcoder":
+                self.transcode_list_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+        except Exception:
+            pass
+
+    def _suggest_transcode_output(self, input_path):
+        path = normalize_live_path(str(input_path or "live/stream1"))
+        head, tail = path.rsplit("/", 1)
+        return f"{head}/{tail}_h264"
+
+    def _on_new_transcode_input_changed(self, _event=None):
+        if not hasattr(self, "var_new_transcode_output"):
+            return
+        current = self.var_new_transcode_input.get().strip()
+        suggested = self._suggest_transcode_output(current)
+        existing = self.var_new_transcode_output.get().strip()
+        # 只有输出框为空或仍保持上一次自动建议时才跟随输入路径更新。
+        old_input = getattr(self, "_last_suggested_transcode_input", None)
+        old_output = self._suggest_transcode_output(old_input) if old_input else ""
+        if not existing or existing == old_output or existing == self._suggest_transcode_output(current):
+            self.var_new_transcode_output.set(suggested)
+        self._last_suggested_transcode_input = current
+
+    def _browse_ffmpeg(self):
+        picked = filedialog.askopenfilename(
+            parent=self.root, title="选择 FFmpeg 可执行文件",
+            filetypes=[("FFmpeg", "ffmpeg.exe"), ("所有文件", "*.*")]
+        )
+        if picked:
+            self.var_ffmpeg_path.set(picked)
+            self.save_transcoder_settings(silent=True)
+
+    def _resolve_ffmpeg_tools(self, configured=None):
+        if configured is None:
+            configured = self.var_ffmpeg_path.get().strip() if hasattr(self, "var_ffmpeg_path") else ""
+        configured = str(configured or "").strip()
+        candidates = []
+        if configured:
+            if os.path.isdir(configured):
+                candidates.append(os.path.join(configured, "ffmpeg.exe" if os.name == "nt" else "ffmpeg"))
+            else:
+                candidates.append(configured)
+        candidates.extend([
+            os.path.join(APP_DIR, "ffmpeg.exe" if os.name == "nt" else "ffmpeg"),
+            shutil.which("ffmpeg") or "",
+        ])
+        ffmpeg = next((os.path.abspath(x) for x in candidates if x and os.path.isfile(x)), "")
+        if not ffmpeg:
+            return "", ""
+        ffprobe_candidates = [
+            os.path.join(os.path.dirname(ffmpeg), "ffprobe.exe" if os.name == "nt" else "ffprobe"),
+            shutil.which("ffprobe") or "",
+        ]
+        ffprobe = next((os.path.abspath(x) for x in ffprobe_candidates if x and os.path.isfile(x)), "")
+        return ffmpeg, ffprobe
+
+    def save_transcoder_settings(self, silent=False):
+        cfg = self._get_transcoder_config()
+        mode_text = self.var_encoder_mode.get() if hasattr(self, "var_encoder_mode") else "自动（优先 AMD，失败回退 CPU）"
+        mode = "amd" if mode_text.startswith("AMD") else ("cpu" if mode_text.startswith("CPU") else "auto")
+        try:
+            bitrate = int(self.var_transcode_bitrate.get())
+            if bitrate not in (2500, 3500, 4000, 5000, 6000, 8000, 10000, 12000, 16000):
+                raise ValueError
+        except Exception:
+            messagebox.showerror("参数错误", "手动/回退码率请选择 2500–16000 Kbps 范围内的列表值。", parent=self.root)
+            return False
+        resolution_text = self.var_transcode_resolution.get() if hasattr(self, "var_transcode_resolution") else "保持原始分辨率"
+        resolution = "1080p" if resolution_text.startswith(("固定 1080p", "最高 1080p")) else ("720p" if resolution_text.startswith(("固定 720p", "最高 720p")) else "source")
+        bitrate_mode_text = self.var_transcode_bitrate_mode.get() if hasattr(self, "var_transcode_bitrate_mode") else "读取输入码率"
+        bitrate_mode = "quality" if bitrate_mode_text.startswith("自动") else ("manual" if bitrate_mode_text.startswith("手动") else "source")
+        cfg.update({
+            "ffmpeg_path": self.var_ffmpeg_path.get().strip(),
+            "encoder_mode": mode,
+            "audio_enabled": bool(self.var_transcode_audio.get()),
+            "output_resolution": resolution,
+            "bitrate_mode": bitrate_mode,
+            "video_bitrate_kbps": bitrate,
+            "auto_start_with_server": bool(self.var_transcode_autostart.get()),
+        })
+        try:
+            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                json.dump(self.config, f, indent=2, ensure_ascii=False)
+            if not silent:
+                self.log("[转码] 设置已保存。")
+            return True
+        except Exception as exc:
+            messagebox.showerror("保存失败", f"无法保存转码设置：{exc}", parent=self.root)
+            return False
+
+    def _detect_transcoder_environment(self):
+        self.save_transcoder_settings(silent=True)
+        configured_ffmpeg = self.var_ffmpeg_path.get().strip()
+        self.log("[转码检测] 正在检测 FFmpeg、FFprobe 和 AMD AMF 编码器…")
+
+        def worker():
+            ffmpeg, ffprobe = self._resolve_ffmpeg_tools(configured_ffmpeg)
+            if not ffmpeg:
+                result = "未找到 ffmpeg.exe。请下载 FFmpeg Windows 完整构建，并在此选择 ffmpeg.exe。"
+            elif not ffprobe:
+                result = f"已找到 FFmpeg：{ffmpeg}\n但没有找到同目录 ffprobe.exe。请确认 FFmpeg 的 bin 目录中同时包含 ffmpeg.exe 和 ffprobe.exe。"
+            else:
+                try:
+                    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+                    version = subprocess.run(
+                        [ffmpeg, "-hide_banner", "-version"], capture_output=True,
+                        text=True, encoding="utf-8", errors="replace", timeout=8,
+                        creationflags=flags
+                    )
+                    enc = subprocess.run(
+                        [ffmpeg, "-hide_banner", "-encoders"], capture_output=True,
+                        text=True, encoding="utf-8", errors="replace", timeout=10,
+                        creationflags=flags
+                    )
+                    output = (enc.stdout or "") + (enc.stderr or "")
+                    has_amf = "h264_amf" in output
+                    version_line = (version.stdout or version.stderr or "").splitlines()
+                    version_line = version_line[0] if version_line else "FFmpeg 版本未知"
+                    gpu_name = self._detect_gpu_name()
+                    result = (
+                        f"{version_line}\nFFprobe：{ffprobe}\n显卡：{gpu_name or '未识别'}\n"
+                        f"H.264 AMF 编码器：{'可用（驱动设备仍需运行时验证）' if has_amf else '此 FFmpeg 未编译 AMF 支持'}"
+                    )
+                except Exception as exc:
+                    result = f"检测失败：{exc}"
+            try:
+                self.root.after(0, self._on_transcoder_environment_result, result)
+            except tk.TclError:
+                pass
+        threading.Thread(target=worker, name="FFmpeg-Detect", daemon=True).start()
+
+    def _detect_gpu_name(self):
+        if os.name != "nt":
+            return ""
+        try:
+            flags = subprocess.CREATE_NO_WINDOW
+            res = subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 "Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name }"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=6, creationflags=flags
+            )
+            return ", ".join(x.strip() for x in res.stdout.splitlines() if x.strip())
+        except Exception:
+            return ""
+
+    def _on_transcoder_environment_result(self, result):
+        self.log("[转码检测] " + result.replace("\n", " | "))
+        messagebox.showinfo("转码环境检测", result, parent=self.root)
+
+    def add_transcode_channel(self):
+        input_path = normalize_live_path(self.var_new_transcode_input.get())
+        output_path = normalize_live_path(self.var_new_transcode_output.get())
+        if input_path == output_path:
+            messagebox.showwarning("路径冲突", "输入路径和输出路径不能相同。", parent=self.root)
+            return
+        channels = self._get_transcoder_config()["channels"]
+        if any(x.get("input_path") == input_path for x in channels):
+            messagebox.showinfo("通道已存在", f"输入通道 {input_path} 已经添加。", parent=self.root)
+            return
+        if any(normalize_live_path(x.get("output_path", "")) == output_path for x in channels):
+            messagebox.showwarning("输出路径冲突", f"输出通道 {output_path} 已被其他转码任务占用。", parent=self.root)
+            return
+        cfg = self._get_transcoder_config()
+        cfg["channels"].append({
+            "id": uuid.uuid4().hex[:10],
+            "input_path": input_path,
+            "output_path": output_path,
+        })
+        self.save_transcoder_settings(silent=True)
+        self._refresh_transcode_channel_rows()
+        self.log(f"[转码] 已添加映射：{input_path} → {output_path}")
+
+    def import_server_stream_paths(self):
+        cfg = self._get_transcoder_config()
+        existing = {x.get("input_path") for x in cfg["channels"]}
+        added = []
+        for path in self.config.get("stream_paths", []):
+            source = normalize_live_path(path)
+            if source not in existing:
+                cfg["channels"].append({
+                    "id": uuid.uuid4().hex[:10],
+                    "input_path": source,
+                    "output_path": self._suggest_transcode_output(source),
+                })
+                existing.add(source)
+                added.append(source)
+        self.save_transcoder_settings(silent=True)
+        self._refresh_transcode_channel_rows()
+        self.log(f"[转码] 已从服务器配置导入 {len(added)} 路通道。")
+        if not added:
+            messagebox.showinfo("提示", "服务器中的通道已经全部导入，无需重复添加。", parent=self.root)
+
+    def _refresh_transcode_channel_rows(self):
+        if not hasattr(self, "transcode_list_frame"):
+            return
+        for child in self.transcode_list_frame.winfo_children():
+            child.destroy()
+        self.transcode_row_widgets = {}
+        channels = self._get_transcoder_config().get("channels", [])
+        if not channels:
+            tk.Label(
+                self.transcode_list_frame,
+                text="还没有转码通道。可以导入服务器现有通道，或在上方手动添加。",
+                bg=BG_CARD, fg=TEXT_HINT, font=sf(("Microsoft YaHei", 10)), pady=sp(28)
+            ).pack(fill="x")
+        for index, item in enumerate(channels, 1):
+            uid = str(item.get("id") or uuid.uuid4().hex[:10])
+            item["id"] = uid
+            source = normalize_live_path(item.get("input_path", "live/stream1"))
+            output = normalize_live_path(item.get("output_path", self._suggest_transcode_output(source)))
+            item["input_path"], item["output_path"] = source, output
+
+            row_card = LightCard(
+                self.transcode_list_frame, radius=16, bg_card=BG_SUBCARD,
+                border=BORDER_SUBTLE, parent_bg=BG_CARD, pad_x=12, pad_y=8
+            )
+            row_card.pack(fill="x", expand=True, pady=(0, sp(7)))
+            row_card.config(height=sp(88))
+            row = row_card.inner
+
+            left = tk.Frame(row, bg=BG_SUBCARD)
+            left.pack(side="left", fill="x", expand=True, padx=(sp(2), sp(6)))
+            first = tk.Frame(left, bg=BG_SUBCARD)
+            first.pack(fill="x")
+            tk.Label(first, text=f"通道 {index:02d}", bg=BG_SUBCARD, fg=TEXT_HINT,
+                     font=sf(("Microsoft YaHei", 8, "bold"))).pack(side="left", padx=(0, sp(10)))
+            status_label = tk.Label(first, text="待启动", bg=BG_SUBCARD, fg=TEXT_MUTED,
+                                    font=sf(("Microsoft YaHei", 9, "bold")))
+            status_label.pack(side="left")
+            detail_label = tk.Label(first, text="等待启动", bg=BG_SUBCARD, fg=TEXT_HINT,
+                                    font=sf(("Microsoft YaHei", 8)))
+            detail_label.pack(side="left", padx=(sp(12), 0))
+            tk.Label(left, text=f"输入  {source}", bg=BG_SUBCARD, fg=TEXT_PRIMARY,
+                     font=sf(("Consolas", 9, "bold")), anchor="w").pack(fill="x", pady=(sp(4), 0))
+            tk.Label(left, text=f"输出  {output}", bg=BG_SUBCARD, fg=TEXT_MUTED,
+                     font=sf(("Consolas", 9)), anchor="w").pack(fill="x", pady=(sp(2), 0))
+
+            buttons = tk.Frame(row, bg=BG_SUBCARD)
+            buttons.pack(side="right", padx=(sp(5), sp(2)))
+            start_btn = PillButton(
+                buttons, text="启动", command=lambda channel_id=uid: self.start_transcode_channel(channel_id),
+                bg_color=GREEN_BG, hover_color="#BBF7D0", fg_color=GREEN_FG,
+                height=29, padx=12, font=("Microsoft YaHei", 8, "bold"), parent_bg=BG_SUBCARD
+            )
+            start_btn.pack(side="left", padx=(0, sp(5)))
+            stop_btn = PillButton(
+                buttons, text="停止", command=lambda channel_id=uid: self.stop_transcode_channel(channel_id),
+                bg_color=BG_PILL, hover_color=BG_PILL_HOVER, fg_color=TEXT_MUTED,
+                border_color=BORDER_CARD, height=29, padx=12,
+                font=("Microsoft YaHei", 8, "bold"), parent_bg=BG_SUBCARD
+            )
+            stop_btn.pack(side="left", padx=(0, sp(5)))
+            copy_btn = PillButton(
+                buttons, text="复制输出地址", command=lambda channel_id=uid: self.copy_transcode_output_url(channel_id),
+                bg_color=ACCENT_SOFT_BG, hover_color=PUSH_PILL_BG, fg_color=ACCENT_BLUE,
+                border_color=ACCENT_SOFT_BORDER, height=29, padx=11,
+                font=("Microsoft YaHei", 8, "bold"), parent_bg=BG_SUBCARD
+            )
+            copy_btn.pack(side="left", padx=(0, sp(5)))
+            delete_btn = PillButton(
+                buttons, text="删除", command=lambda channel_id=uid: self.delete_transcode_channel(channel_id),
+                bg_color=RED_BG, hover_color="#FECACA", fg_color=RED_FG,
+                height=29, padx=12, font=("Microsoft YaHei", 8, "bold"), parent_bg=BG_SUBCARD
+            )
+            delete_btn.pack(side="left")
+            self.transcode_row_widgets[uid] = {
+                "status": status_label, "detail": detail_label,
+                "start": start_btn, "stop": stop_btn,
+            }
+        self._refresh_transcoder_overall_status()
+
+    def delete_transcode_channel(self, uid):
+        if uid in self.transcode_jobs:
+            self.stop_transcode_channel(uid)
+        cfg = self._get_transcoder_config()
+        cfg["channels"] = [x for x in cfg["channels"] if str(x.get("id")) != str(uid)]
+        self.save_transcoder_settings(silent=True)
+        self._refresh_transcode_channel_rows()
+        self.log(f"[转码] 已删除通道配置：{uid}")
+
+    def copy_transcode_output_url(self, uid):
+        channel = self._channel_config(uid)
+        if not channel:
+            return
+        try:
+            port = int(self.ent_rtmp_port.get().strip())
+            # vMix 与 MediaMTX 在同一台电脑上运行，复制回环地址可避免绕行局域网。
+            public_url = f"rtmp://127.0.0.1:{port}/{normalize_live_path(channel.get('output_path', ''))}"
+            self.root.clipboard_clear()
+            self.root.clipboard_append(public_url)
+            self.log(f"[转码] 已复制输出地址：{public_url}")
+        except Exception as exc:
+            messagebox.showerror("复制失败", str(exc), parent=self.root)
+
+    def _channel_config(self, uid):
+        for item in self._get_transcoder_config().get("channels", []):
+            if str(item.get("id")) == str(uid):
+                return item
+        return None
+
+    def _update_transcode_channel_ui(self, uid, status, detail=""):
+        row = self.transcode_row_widgets.get(str(uid))
+        if row:
+            color = GREEN_FG if status in ("运行中", "H.264 直通") else (RED_FG if status in ("错误", "AMF 不可用", "AMF 启动失败", "编码器不可用") else TEXT_MUTED)
+            try:
+                row["status"].config(text=status, fg=color)
+                row["detail"].config(text=detail)
+            except tk.TclError:
+                pass
+        self._refresh_transcoder_overall_status()
+
+    def _refresh_transcoder_overall_status(self):
+        if not hasattr(self, "lbl_transcoder_overall"):
+            return
+        running = len(self.transcode_jobs)
+        if running:
+            self.lbl_transcoder_overall.set_style(
+                text=f"转码任务运行中 · {running} 路",
+                bg_color=GREEN_BG, hover_color="#BBF7D0", fg_color=GREEN_FG, border_color=""
+            )
+        else:
+            self.lbl_transcoder_overall.set_style(
+                text="转码服务待命", bg_color=ACCENT_SOFT_BG,
+                hover_color=ACCENT_SOFT_BG, fg_color=ACCENT_BLUE,
+                border_color=ACCENT_SOFT_BORDER
+            )
+
+    def _local_rtmp_url(self, path):
+        try:
+            port = int(self.ent_rtmp_port.get().strip())
+        except Exception:
+            port = int(self.config.get("protocols", {}).get("rtmp_port", 1935))
+        return f"rtmp://127.0.0.1:{port}/{normalize_live_path(path)}"
+
+    def _probe_rtmp_stream(self, ffprobe, input_url):
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        cmd = [
+            ffprobe, "-v", "error", "-rw_timeout", "6000000",
+            "-analyzeduration", "2500000", "-probesize", "4000000",
+            "-show_entries", "stream=codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,bit_rate:format=bit_rate",
+            "-of", "json", input_url,
+        ]
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=10, creationflags=flags
+        )
+        if result.returncode != 0:
+            raise RuntimeError((result.stderr or "FFprobe 未能识别输入流").strip()[-500:])
+        payload = json.loads(result.stdout or "{}")
+        streams = payload.get("streams", [])
+        video = next((x for x in streams if x.get("codec_type") == "video"), None)
+        audio = next((x for x in streams if x.get("codec_type") == "audio"), None)
+        if not video:
+            raise RuntimeError("输入流中没有检测到视频轨道")
+        return video, audio, payload.get("format", {}) or {}
+
+    @staticmethod
+    def _safe_positive_int(value):
+        try:
+            number = int(float(value))
+            return number if number > 0 else 0
+        except (TypeError, ValueError, OverflowError):
+            return 0
+
+    def _select_transcode_bitrate(self, video, audio, format_info, cfg, out_width, out_height):
+        """返回输出目标码率（Kbps）。输入元数据缺失或为 0 时，使用用户设置的回退值。"""
+        fallback = self._safe_positive_int(cfg.get("video_bitrate_kbps", 8000)) or 8000
+        mode = str(cfg.get("bitrate_mode", "source"))
+        if mode == "manual":
+            return fallback, "手动目标"
+        if mode == "quality":
+            pixels = max(2, int(out_width or 1920)) * max(2, int(out_height or 1080))
+            # 约 1080p=6.5 Mbps、720p=3.0 Mbps；原始分辨率按像素量缩放并设上下限。
+            rate = int(round(6500 * pixels / (1920 * 1080) / 250) * 250)
+            rate = max(2500, min(16000, rate))
+            return rate, "自动画质优化"
+
+        source_bps = self._safe_positive_int((video or {}).get("bit_rate"))
+        source_label = "视频轨道码率"
+        if not source_bps:
+            total_bps = self._safe_positive_int((format_info or {}).get("bit_rate"))
+            audio_bps = self._safe_positive_int((audio or {}).get("bit_rate"))
+            if total_bps:
+                source_bps = max(0, total_bps - audio_bps)
+                source_label = "容器总码率估算"
+        if source_bps:
+            # 避免异常元数据引发过高输出占用。
+            return max(500, min(50000, int(round(source_bps / 1000)))), source_label
+        return fallback, f"输入码率未提供，使用回退值 {fallback} Kbps"
+
+    def _read_ffmpeg_encoder_list(self, ffmpeg):
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        result = subprocess.run(
+            [ffmpeg, "-hide_banner", "-encoders"], capture_output=True,
+            text=True, encoding="utf-8", errors="replace", timeout=10,
+            creationflags=flags
+        )
+        return (result.stdout or "") + (result.stderr or "")
+
+    def _build_ffmpeg_transcode_command(self, ffmpeg, input_url, output_url,
+                                        video_codec, audio_codec, audio_enabled,
+                                        encoder, bitrate_kbps, output_resolution="source",
+                                        source_width=1920, source_height=1080,
+                                        bitrate_mode="source", fps="30/1"):
+        cmd = [
+            ffmpeg, "-hide_banner", "-loglevel", "info", "-nostdin",
+            "-progress", "pipe:1", "-nostats",
+            "-rw_timeout", "6000000", "-fflags", "+discardcorrupt",
+            "-analyzeduration", "2500000", "-probesize", "4000000",
+            "-i", input_url,
+            "-map", "0:v:0", "-sn", "-dn",
+        ]
+        if audio_enabled:
+            cmd += ["-map", "0:a:0?"]
+        else:
+            cmd += ["-an"]
+
+        video_codec = str(video_codec or "").lower()
+        output_resolution = output_resolution if output_resolution in ("source", "1080p", "720p") else "source"
+        try:
+            original_width = max(2, int(source_width))
+            original_height = max(2, int(source_height))
+        except (TypeError, ValueError, OverflowError):
+            original_width, original_height = 1920, 1080
+        target_edge = 1920 if output_resolution == "1080p" else (1280 if output_resolution == "720p" else None)
+        needs_scale = bool(target_edge and max(original_width, original_height) > target_edge)
+        needs_encode = video_codec not in ("h264", "avc") or needs_scale
+        if not needs_encode:
+            # H.264 且保持源分辨率时，直接复制视频码流，避免二次有损编码。
+            cmd += ["-c:v", "copy"]
+        else:
+            if needs_scale:
+                try:
+                    longest_edge = 1920 if output_resolution == "1080p" else 1280
+                    ratio = min(1.0, float(longest_edge) / float(max(original_width, original_height)))
+                    scaled_w = max(2, int(original_width * ratio) // 2 * 2)
+                    scaled_h = max(2, int(original_height * ratio) // 2 * 2)
+                    cmd += ["-vf", f"scale={scaled_w}:{scaled_h}"]
+                except (TypeError, ValueError, OverflowError):
+                    # 元数据不全时不猜尺寸，保留源分辨率，避免启动失败。
+                    pass
+
+            if encoder == "amf":
+                cmd += [
+                    "-c:v", "h264_amf", "-usage", "lowlatency", "-quality", "speed",
+                    "-rc", "cbr", "-b:v", f"{bitrate_kbps}k", "-maxrate", f"{bitrate_kbps}k",
+                    "-bufsize", f"{max(1000, bitrate_kbps // 5)}k",
+                    "-profile:v", "high", "-pix_fmt", "yuv420p",
+                ]
+            else:
+                # CPU 只作为手动选项或 AMF 失败后的回退；veryfast/zerolatency 降低额外负担。
+                if bitrate_mode == "quality":
+                    cmd += [
+                        "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
+                        "-profile:v", "high", "-pix_fmt", "yuv420p", "-crf", "20",
+                        "-maxrate", f"{int(bitrate_kbps * 1.25)}k", "-bufsize", f"{bitrate_kbps * 2}k",
+                    ]
+                else:
+                    cmd += [
+                        "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
+                        "-profile:v", "high", "-pix_fmt", "yuv420p", "-b:v", f"{bitrate_kbps}k",
+                        "-maxrate", f"{bitrate_kbps}k", "-bufsize", f"{bitrate_kbps * 2}k",
+                    ]
+
+            # 约两秒一个关键帧；不改变输入帧率。
+            try:
+                fps_text = str(fps or "30/1")
+                if "/" in fps_text:
+                    numerator, denominator = fps_text.split("/", 1)
+                    fps_value = float(numerator) / max(0.001, float(denominator))
+                else:
+                    fps_value = float(fps_text)
+                gop = max(24, min(240, int(round(fps_value * 2))))
+            except (TypeError, ValueError, ZeroDivisionError):
+                gop = 60
+            cmd += ["-g", str(gop), "-bf", "0"]
+            if encoder != "amf":
+                cmd += ["-keyint_min", str(gop), "-sc_threshold", "0"]
+
+        if audio_enabled:
+            if audio_codec == "aac":
+                cmd += ["-c:a", "copy"]
+            else:
+                cmd += ["-c:a", "aac", "-b:a", "160k", "-ar", "48000"]
+        cmd += [
+            "-max_muxing_queue_size", "1024", "-flvflags", "no_duration_filesize",
+            "-flush_packets", "1", "-f", "flv", output_url,
+        ]
+        return cmd
+
+    def start_transcode_channel(self, uid):
+        if not self.process or self.process.poll() is not None:
+            messagebox.showwarning("MediaMTX 尚未启动", "请先启动 MediaMTX 服务器，再启动转码通道。", parent=self.root)
+            return
+        if not bool(self.config.get("protocols", {}).get("rtmp_enabled", True)):
+            messagebox.showwarning("RTMP 未启用", "当前 MediaMTX 配置已关闭 RTMP。请先在服务器设置中启用 RTMP，再启动转码通道。", parent=self.root)
+            return
+        if uid in self.transcode_jobs:
+            return
+        if not self.save_transcoder_settings(silent=True):
+            return
+        channel = self._channel_config(uid)
+        if not channel:
+            return
+        source = normalize_live_path(channel.get("input_path", ""))
+        output = normalize_live_path(channel.get("output_path", ""))
+        if source == output:
+            messagebox.showerror("路径冲突", "转码输入和输出路径不能相同。", parent=self.root)
+            return
+        ffmpeg, ffprobe = self._resolve_ffmpeg_tools()
+        if not ffmpeg or not ffprobe:
+            messagebox.showerror(
+                "缺少 FFmpeg 组件",
+                "需要 ffmpeg.exe 和同目录的 ffprobe.exe。请在转码设置中选择 FFmpeg 所在目录中的 ffmpeg.exe。",
+                parent=self.root
+            )
+            return
+        try:
+            rtmp_port = int(self.ent_rtmp_port.get().strip())
+        except Exception:
+            rtmp_port = int(self.config.get("protocols", {}).get("rtmp_port", 1935))
+        input_url = f"rtmp://127.0.0.1:{rtmp_port}/{source}"
+        output_url = f"rtmp://127.0.0.1:{rtmp_port}/{output}"
+        cfg_snapshot = dict(self._get_transcoder_config())
+        stop_event = threading.Event()
+        self.transcode_jobs[uid] = {"event": stop_event}
+        self._update_transcode_channel_ui(uid, "连接中", "等待探测输入流…")
+        self.log(f"[转码] 启动通道：{source} → {output}")
+        thread = threading.Thread(
+            target=self._transcode_supervisor,
+            args=(uid, source, output, input_url, output_url, ffmpeg, ffprobe, stop_event, cfg_snapshot),
+            name=f"RTMP-Transcode-{uid}", daemon=True
+        )
+        self.transcode_jobs[uid]["thread"] = thread
+        thread.start()
+        self._refresh_transcoder_overall_status()
+
+    def start_all_transcoders(self):
+        if not self.process or self.process.poll() is not None:
+            messagebox.showwarning("MediaMTX 尚未启动", "请先启动 MediaMTX 服务器。", parent=self.root)
+            return
+        for item in list(self._get_transcoder_config().get("channels", [])):
+            self.start_transcode_channel(str(item.get("id")))
+
+    def stop_transcode_channel(self, uid):
+        job = self.transcode_jobs.get(str(uid))
+        if not job:
+            return
+        job["event"].set()
+        proc = self.transcode_processes.get(str(uid))
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        self._update_transcode_channel_ui(str(uid), "正在停止", "正在结束 FFmpeg 进程…")
+        self.log(f"[转码] 已请求停止通道：{uid}")
+
+    def stop_all_transcoders(self):
+        for uid in list(self.transcode_jobs.keys()):
+            self.stop_transcode_channel(uid)
+
+    def _transcode_supervisor(self, uid, source, output, input_url, output_url,
+                              ffmpeg, ffprobe, stop_event, cfg):
+        mode = cfg.get("encoder_mode", "auto")
+        audio_enabled = bool(cfg.get("audio_enabled", True))
+        bitrate = int(cfg.get("video_bitrate_kbps", 8000))
+        reconnect_delay = max(1, min(10, int(cfg.get("reconnect_delay_sec", 2))))
+        encoder_list = ""
+        auto_use_cpu = False
+        encoder_list_checked = False
+        fail_count = 0
+        proc = None
+        final_status = "已停止"
+        final_detail = "转码任务已停止"
+        try:
+            while not stop_event.is_set() and not self._transcoder_closing:
+                try:
+                    self.root.after(0, self._update_transcode_channel_ui, uid, "探测输入", "正在识别视频编码和音频轨道…")
+                    video, audio, format_info = self._probe_rtmp_stream(ffprobe, input_url)
+                    if stop_event.is_set():
+                        break
+                    codec = str(video.get("codec_name", "")).lower()
+                    audio_codec = str(audio.get("codec_name", "")).lower() if audio else ""
+                    width = self._safe_positive_int(video.get("width")) or 1920
+                    height = self._safe_positive_int(video.get("height")) or 1080
+                    fps = video.get("avg_frame_rate") or video.get("r_frame_rate", "30/1")
+                    output_resolution = str(cfg.get("output_resolution", "source"))
+                    if output_resolution not in ("source", "1080p", "720p"):
+                        output_resolution = "source"
+                    output_width, output_height = width, height
+                    if output_resolution in ("1080p", "720p"):
+                        edge = 1920 if output_resolution == "1080p" else 1280
+                        ratio = min(1.0, float(edge) / float(max(width, height)))
+                        output_width = max(2, int(width * ratio) // 2 * 2)
+                        output_height = max(2, int(height * ratio) // 2 * 2)
+                    bitrate, bitrate_reason = self._select_transcode_bitrate(
+                        video, audio, format_info, cfg, output_width, output_height
+                    )
+                    bitrate_mode = str(cfg.get("bitrate_mode", "source"))
+                    needs_reencode = codec not in ("h264", "avc") or (output_width, output_height) != (width, height)
+                    if codec not in ("h264", "avc", "hevc", "h265"):
+                        raise RuntimeError(f"暂不支持输入视频编码：{codec or '未知'}；支持 H.264 / H.265")
+
+                    if not needs_reencode:
+                        encoder = "copy"
+                        encoder_label = "H.264 视频直通"
+                    else:
+                        if not encoder_list_checked:
+                            encoder_list = self._read_ffmpeg_encoder_list(ffmpeg)
+                            encoder_list_checked = True
+                        has_amf = "h264_amf" in encoder_list
+                        if mode == "cpu":
+                            encoder = "cpu"
+                        elif mode == "amd":
+                            if not has_amf:
+                                raise RuntimeError("当前 FFmpeg 未包含 h264_amf；请选择自动/CPU，或更换带 AMF 的 FFmpeg 构建。")
+                            encoder = "amf"
+                        else:
+                            encoder = "cpu" if auto_use_cpu or not has_amf else "amf"
+                        if encoder == "cpu" and "libx264" not in encoder_list:
+                            final_status = "编码器不可用"
+                            final_detail = "当前 FFmpeg 未包含 libx264 编码器"
+                            self.root.after(0, self._update_transcode_channel_ui, uid, final_status, final_detail)
+                            self.root.after(0, self.log, f"[转码] {source}：当前 FFmpeg 未包含 libx264 编码器。")
+                            break
+                        encoder_label = "AMD AMF 硬件编码" if encoder == "amf" else "CPU x264 软件编码"
+
+                    command = self._build_ffmpeg_transcode_command(
+                        ffmpeg, input_url, output_url, codec, audio_codec,
+                        audio_enabled, encoder, bitrate,
+                        output_resolution=output_resolution,
+                        source_width=width, source_height=height,
+                        bitrate_mode=bitrate_mode, fps=fps
+                    )
+                    rate_detail = f"目标 {bitrate} Kbps（{bitrate_reason}）" if needs_reencode else "视频码流直通（不重新设定码率）"
+                    self.root.after(
+                        0, self._update_transcode_channel_ui, uid,
+                        "运行中" if encoder != "copy" else "H.264 直通",
+                        f"{width}×{height} → {output_width}×{output_height} · {fps} · {encoder_label} · {rate_detail}" + (" · 静音输出" if not audio_enabled else "")
+                    )
+                    self.root.after(0, self.log, f"[转码] {source} 检测为 {codec.upper()}，方式：{encoder_label}，{rate_detail}，音频：{'保留' if audio_enabled else '关闭'}。")
+                    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+                    started_at = time.time()
+                    proc = subprocess.Popen(
+                        command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                        errors="replace", bufsize=1, creationflags=flags
+                    )
+                    self.transcode_processes[uid] = proc
+                    progress = {}
+                    last_ui = 0.0
+                    last_error_lines = []
+                    if proc.stdout is not None:
+                        for raw_line in iter(proc.stdout.readline, ""):
+                            if stop_event.is_set():
+                                break
+                            line = raw_line.strip()
+                            if not line:
+                                continue
+                            if "=" in line:
+                                key, value = line.split("=", 1)
+                                if key in ("frame", "fps", "bitrate", "out_time", "speed", "progress"):
+                                    progress[key] = value
+                                    if time.time() - last_ui >= 1.0:
+                                        detail = f"{encoder_label} · {progress.get('fps', '?')} FPS · {progress.get('bitrate', '码率统计中')}"
+                                        self.root.after(0, self._update_transcode_channel_ui, uid,
+                                                        "运行中" if encoder != "copy" else "H.264 直通", detail)
+                                        last_ui = time.time()
+                                    continue
+                            low = line.lower()
+                            if any(token in low for token in ("error", "failed", "invalid", "warning")):
+                                last_error_lines.append(line[-260:])
+                                last_error_lines = last_error_lines[-4:]
+                                self.root.after(0, self.log, f"[FFmpeg:{source}] {line[-400:]}")
+                    try:
+                        proc.stdout.close() if proc.stdout else None
+                    except Exception:
+                        pass
+                    return_code = proc.wait()
+                    self.transcode_processes.pop(uid, None)
+                    if stop_event.is_set():
+                        break
+                    runtime = time.time() - started_at
+                    fail_count += 1
+                    # 自动模式下，如果 AMF 在启动阶段迅速失败，切换 CPU 后继续重连；手动 AMD 模式不擅自切换。
+                    amf_failure = any(
+                        token in " ".join(last_error_lines).lower()
+                        for token in ("amf", "failed to initialize encoder", "error initializing output stream", "device")
+                    )
+                    if mode == "auto" and encoder == "amf" and runtime < 12 and return_code != 0 and amf_failure:
+                        auto_use_cpu = True
+                        self.root.after(0, self.log, f"[转码] AMD AMF 初始化/运行失败，自动回退 CPU x264。详情：{' | '.join(last_error_lines[-2:])}")
+                    elif mode == "amd" and encoder == "amf" and runtime < 12 and return_code != 0 and amf_failure:
+                        final_status = "AMF 启动失败"
+                        final_detail = "请改用自动/CPU，或检查驱动与 FFmpeg"
+                        self.root.after(0, self._update_transcode_channel_ui, uid, final_status, final_detail)
+                        self.root.after(0, self.log, f"[转码] AMD AMF 启动失败，已停止该通道。详情：{' | '.join(last_error_lines[-2:])}")
+                        break
+                    elif return_code != 0:
+                        self.root.after(0, self.log, f"[转码] FFmpeg 退出（代码 {return_code}），{reconnect_delay} 秒后重连。")
+                    else:
+                        self.root.after(0, self.log, f"[转码] FFmpeg 已结束，{reconnect_delay} 秒后重新探测输入流。")
+                    self.root.after(0, self._update_transcode_channel_ui, uid, "等待重连", f"第 {fail_count} 次重连 · {reconnect_delay} 秒后重试")
+                except subprocess.TimeoutExpired:
+                    fail_count += 1
+                    self.root.after(0, self._update_transcode_channel_ui, uid, "等待输入", "FFprobe 等待输入流超时，稍后重试…")
+                    self.root.after(0, self.log, f"[转码] {source} 尚未就绪（探测超时），稍后重试。")
+                except Exception as exc:
+                    fail_count += 1
+                    error_text = str(exc)
+                    if mode == "amd" and ("h264_amf" in error_text.lower() or "amf" in error_text.lower()):
+                        final_status = "AMF 不可用"
+                        final_detail = error_text[:110]
+                        self.root.after(0, self._update_transcode_channel_ui, uid, final_status, final_detail)
+                        self.root.after(0, self.log, f"[转码] {source}：{error_text}")
+                        break
+                    self.root.after(0, self._update_transcode_channel_ui, uid, "等待输入", error_text[:110])
+                    self.root.after(0, self.log, f"[转码] {source}：{error_text}")
+                if stop_event.wait(reconnect_delay):
+                    break
+        finally:
+            current_proc = self.transcode_processes.get(uid)
+            if current_proc is proc:
+                self.transcode_processes.pop(uid, None)
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.5)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            current_job = self.transcode_jobs.get(uid)
+            if current_job and current_job.get("event") is stop_event:
+                self.transcode_jobs.pop(uid, None)
+            if not self._transcoder_closing:
+                try:
+                    self.root.after(0, self._update_transcode_channel_ui, uid, final_status, final_detail)
+                    self.root.after(0, self._refresh_transcoder_overall_status)
+                    self.root.after(0, self.log, f"[转码] 通道任务结束：{source}")
+                except tk.TclError:
+                    pass
+
+    def _start_enabled_transcoders(self):
+        if not self.process or self.process.poll() is not None:
+            return
+        self.start_all_transcoders()
+
 
     def _apply_network_mode_ui(self):
         mode = self.config.get("network_mode", "lan")
@@ -2452,6 +3693,8 @@ paths:
         if killed:
             self.log(f"[进程清理] 已清理旧版残留引擎进程：{', '.join(killed)}")
         self.log(f"[启动] 流媒体引擎已启动，本机监听 IP: {self.local_ip}")
+        if bool(self._get_transcoder_config().get("auto_start_with_server", False)):
+            self.root.after(1200, self._start_enabled_transcoders)
         threading.Thread(
             target=self._read_output,
             args=(proc,),
@@ -2536,6 +3779,7 @@ paths:
         self.process = None
         self.start_ts = None
         self._stopping = False
+        self.stop_all_transcoders()
         self._active_stream_paths = set()
         self._update_stream_activity_ui()
         self._draw_status_badge(False)
@@ -2557,6 +3801,7 @@ paths:
 
         self._stopping = True
         self._intentional_stop = True
+        self.stop_all_transcoders()
         self.log("[停止] 正在停止流媒体引擎…")
 
         def worker():
@@ -2583,6 +3828,18 @@ paths:
         if self._closing:
             return
         self._closing = True
+        self._transcoder_closing = True
+        for job in list(self.transcode_jobs.values()):
+            try:
+                job["event"].set()
+            except Exception:
+                pass
+        for trans_proc in list(self.transcode_processes.values()):
+            try:
+                if trans_proc is not None and trans_proc.poll() is None:
+                    trans_proc.terminate()
+            except Exception:
+                pass
         proc = self.process
         if proc is not None and proc.poll() is None:
             try:

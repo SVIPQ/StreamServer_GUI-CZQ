@@ -188,3 +188,7 @@ server_config.json
 /.idea
 main backup.py
 main backup2.py
+ffmpeg.exe
+ffplay.exe
+ffprobe.exe
+ffprobe.exe

@@ -56,6 +56,56 @@ jobs:
           }
           Copy-Item -Path $mtxExe.FullName -Destination "mediamtx.exe" -Force
 
+      - name: Download FFmpeg and FFprobe (with H.264 AMF support)
+        shell: pwsh
+        run: |
+          $ffmpegUrl = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+          Invoke-WebRequest -Uri $ffmpegUrl -OutFile "ffmpeg-release-essentials.zip"
+
+          # 尝试获取发布包 SHA-256；能获取时必须校验通过。
+          $hashText = $null
+          try {
+            $hashText = (Invoke-WebRequest -Uri ("${ffmpegUrl}.sha256") -TimeoutSec 20).Content
+          } catch {
+            Write-Warning "暂时无法获取 FFmpeg SHA-256 校验信息：$($_.Exception.Message)"
+          }
+          if ($hashText) {
+            $expectedHash = [regex]::Match($hashText, '(?i)\b[0-9a-f]{64}\b').Value.ToUpperInvariant()
+            if ($expectedHash) {
+              $actualHash = (Get-FileHash "ffmpeg-release-essentials.zip" -Algorithm SHA256).Hash.ToUpperInvariant()
+              if ($actualHash -ne $expectedHash) {
+                throw "FFmpeg 压缩包 SHA-256 校验失败。"
+              }
+            } else {
+              Write-Warning "未能解析 FFmpeg SHA-256 校验值，继续执行文件检查。"
+            }
+          }
+
+          Expand-Archive -Path "ffmpeg-release-essentials.zip" -DestinationPath "ffmpeg_extract" -Force
+          $ffmpegExe = Get-ChildItem -Path "ffmpeg_extract" -Filter "ffmpeg.exe" -Recurse | Select-Object -First 1
+          $ffprobeExe = Get-ChildItem -Path "ffmpeg_extract" -Filter "ffprobe.exe" -Recurse | Select-Object -First 1
+          if (-not $ffmpegExe -or -not $ffprobeExe) {
+            throw "FFmpeg 压缩包中未同时找到 ffmpeg.exe 和 ffprobe.exe。"
+          }
+
+          $encoderOutput = (& $ffmpegExe.FullName -hide_banner -encoders 2>&1 | Out-String)
+          if ($encoderOutput -notmatch 'libx264') {
+            throw "下载的 FFmpeg 未包含 libx264，无法提供 CPU 软件编码。"
+          }
+          if ($encoderOutput -notmatch 'h264_amf') {
+            throw "下载的 FFmpeg 未包含 h264_amf，不能满足 AMD AMF 编码功能。"
+          }
+          & $ffprobeExe.FullName -hide_banner -version
+          if ($LASTEXITCODE -ne 0) {
+            throw "FFprobe 自检失败。"
+          }
+
+          New-Item -ItemType Directory -Force -Path "ffmpeg_runtime" | Out-Null
+          Copy-Item -Path $ffmpegExe.FullName -Destination "ffmpeg_runtime\ffmpeg.exe" -Force
+          Copy-Item -Path $ffprobeExe.FullName -Destination "ffmpeg_runtime\ffprobe.exe" -Force
+          Invoke-WebRequest -Uri "https://www.gnu.org/licenses/gpl-3.0.txt" -OutFile "ffmpeg_runtime\FFmpeg-GPLv3-LICENSE.txt"
+          Write-Host "FFmpeg 与 FFprobe 已准备好，AMF 编码器清单检查通过。"
+
       - name: Build EXE and Installer
         shell: pwsh
         run: |
@@ -81,6 +131,11 @@ jobs:
             main.py
 
           Copy-Item -Path "mediamtx.exe" -Destination "dist\$pkgName\mediamtx.exe" -Force
+
+          # 程序通过 APP_DIR 自动查找同级 ffmpeg.exe / ffprobe.exe。
+          Copy-Item -Path "ffmpeg_runtime\ffmpeg.exe" -Destination "dist\$pkgName\ffmpeg.exe" -Force
+          Copy-Item -Path "ffmpeg_runtime\ffprobe.exe" -Destination "dist\$pkgName\ffprobe.exe" -Force
+          Copy-Item -Path "ffmpeg_runtime\FFmpeg-GPLv3-LICENSE.txt" -Destination "dist\$pkgName\FFmpeg-GPLv3-LICENSE.txt" -Force
 
           if (Test-Path "server_config.json") {
             Copy-Item -Path "server_config.json" -Destination "dist\$pkgName\server_config.json" -Force
